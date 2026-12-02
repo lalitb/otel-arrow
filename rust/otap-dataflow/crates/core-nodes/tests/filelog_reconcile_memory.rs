@@ -70,7 +70,7 @@ fn finish(r: &mut Reconciler, generation: u64, count: usize, complete: bool) {
             Duration::ZERO,
             |_| {},
         )
-        .unwrap();
+        .expect("finish the active scan");
     assert_eq!(summary.complete, complete);
 }
 
@@ -85,7 +85,8 @@ struct Sample {
 fn sample(name: &'static str, r: &Reconciler, limits: ReconcileLimits) -> Sample {
     let stats = dhat::HeapStats::get();
     let retained = r.retained_bytes();
-    let allowance = usize::try_from(limits.storage_bound().unwrap()).unwrap();
+    let allowance = usize::try_from(limits.storage_bound().expect("representable storage bound"))
+        .expect("storage bound fits the target");
     assert!(
         stats.curr_bytes <= retained,
         "{name}: live exceeds retained estimate"
@@ -109,7 +110,7 @@ fn measure<const S: usize>(
     run: impl FnOnce(&mut Reconciler) -> [Sample; S],
 ) {
     let profiler = dhat::Profiler::builder().testing().build();
-    let mut r = Reconciler::new(limits).unwrap();
+    let mut r = Reconciler::new(limits).expect("admit fixture limits");
     let samples = run(&mut r);
     drop(r);
     assert_eq!(dhat::HeapStats::get().curr_bytes, 0);
@@ -125,7 +126,7 @@ fn measure<const S: usize>(
             s.retained,
             s.allowance
         )
-        .unwrap();
+        .expect("write heap measurement");
     }
 }
 
@@ -150,24 +151,31 @@ fn long_aliases() {
         .collect();
     measure(limits, |r| {
         for f in files {
-            r.track(f).unwrap();
+            r.track(f).expect("track long binding");
         }
         for generation in 1..=2 {
-            r.begin(generation, Duration::ZERO, generation).unwrap();
+            r.begin(generation, Duration::ZERO, generation)
+                .expect("begin alias pass");
             for (small, large) in &aliases {
                 r.observe(generation, small, Duration::ZERO, |_| {})
-                    .unwrap();
+                    .expect("observe first alias");
                 r.observe(generation, large, Duration::ZERO, |_| {})
-                    .unwrap();
+                    .expect("observe growing alias");
             }
             finish(r, generation, 2 * N, true);
         }
         assert_eq!(r.stats(Duration::ZERO).tracked, N);
         let full = sample("long-aliases", r, limits);
         for (_, alias) in &aliases {
-            let id = TrackedId(alias.locator.unwrap().inode);
-            assert!(r.rebind(2, id, |p| p == alias.path).unwrap());
-            assert_eq!(r.tracked(id).unwrap().binding.as_ref(), Some(&alias.path));
+            let id = TrackedId(alias.locator.expect("fixture locator").inode);
+            assert!(
+                r.rebind(2, id, |p| p == alias.path)
+                    .expect("publish validated alias")
+            );
+            assert_eq!(
+                r.tracked(id).expect("retained identity").binding.as_ref(),
+                Some(&alias.path)
+            );
         }
         let rebound = sample("rebind", r, limits);
         assert!(rebound.peak <= full.live + L + 16);
@@ -189,12 +197,12 @@ fn short_churn(with_paths: bool) {
     measure(limits, |r| {
         let mut files = files.into_iter();
         for f in files.by_ref().take(N) {
-            r.track(f).unwrap();
+            r.track(f).expect("fill tracked slots");
         }
         let before = r.retained_bytes();
         for (id, f) in (1..).zip(files) {
-            drop(r.untrack(TrackedId(id)).unwrap());
-            r.track(f).unwrap();
+            drop(r.untrack(TrackedId(id)).expect("remove oldest identity"));
+            r.track(f).expect("reuse tracked slot");
         }
         assert_eq!(r.retained_bytes(), before);
         assert_eq!(r.stats(Duration::ZERO).tracked, N);
@@ -233,40 +241,45 @@ fn candidates() {
         .collect();
     measure(limits, |r| {
         let empty = sample("construction", r, limits);
-        r.begin(1, Duration::ZERO, 1).unwrap();
-        r.observe(1, &inputs[0].0, Duration::ZERO, |_| {}).unwrap();
+        r.begin(1, Duration::ZERO, 1).expect("begin pending pass");
+        r.observe(1, &inputs[0].0, Duration::ZERO, |_| {})
+            .expect("retain first candidate");
         assert_eq!(r.stats(Duration::ZERO).pending, 1);
         let sparse = sample("sparse", r, limits);
         for (small, _) in &inputs[1..N] {
-            r.observe(1, small, Duration::ZERO, |_| {}).unwrap();
+            r.observe(1, small, Duration::ZERO, |_| {})
+                .expect("fill pending slots");
         }
         finish(r, 1, N, true);
 
         // Only overflow locators are seen in this incomplete pass. Every offered
         // slot must therefore come from the sample while all N old slots survive.
-        r.begin(2, Duration::ZERO, 2).unwrap();
+        r.begin(2, Duration::ZERO, 2).expect("begin overflow pass");
         for (small, _) in &inputs[N..] {
-            r.observe(2, small, Duration::ZERO, |_| {}).unwrap();
+            r.observe(2, small, Duration::ZERO, |_| {})
+                .expect("sample overflowing candidate");
         }
         finish(r, 2, 2 * O, false);
         assert_eq!(r.stats(Duration::ZERO).pending, N);
         assert_eq!(
             r.offers()
-                .unwrap()
+                .expect("offers after incomplete pass")
                 .filter(|o| o.candidate.locator.inode > N as u64)
                 .count(),
             O
         );
 
-        r.begin(3, Duration::ZERO, 3).unwrap();
+        r.begin(3, Duration::ZERO, 3).expect("begin refresh pass");
         for (small, large) in &inputs {
-            r.observe(3, small, Duration::ZERO, |_| {}).unwrap();
-            r.observe(3, large, Duration::ZERO, |_| {}).unwrap();
+            r.observe(3, small, Duration::ZERO, |_| {})
+                .expect("refresh candidate");
+            r.observe(3, large, Duration::ZERO, |_| {})
+                .expect("grow candidate buffers");
         }
         finish(r, 3, 2 * inputs.len(), true);
         assert_eq!(r.stats(Duration::ZERO).pending, N);
         assert!(r.stats(Duration::ZERO).overflow_observations >= (4 * O) as u64);
-        for offer in r.offers().unwrap() {
+        for offer in r.offers().expect("offers after complete pass") {
             let id = offer.candidate.locator.inode;
             assert_eq!(offer.candidate.fingerprint.len(), F);
             changes.push(AdmissionChange {
@@ -282,7 +295,7 @@ fn candidates() {
                 assert_eq!(borrowed.len(), O);
                 Ok::<_, ()>(Some(Duration::ZERO))
             })
-            .unwrap()
+            .expect("commit selected admissions")
         );
         assert_eq!(r.stats(Duration::ZERO).tracked, O);
         let published = sample("group-publication", r, limits);

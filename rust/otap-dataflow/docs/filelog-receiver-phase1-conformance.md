@@ -54,18 +54,56 @@ The standalone constructor uses its supplied path, fingerprint and population
 limits. Both standalone construction and combined configuration admission accept
 equality at 1,073,741,824 bytes. At the defaults (`T=10000`, `Q=10000`, `O=512`,
 `F=1000`) standalone accounts for 243,151,080 bytes. The combined estimate is
-1,022,112,928 bytes, up from 987,751,248.
+1,022,112,928 bytes, up from 987,751,248. This leaves 51,628,896 bytes under
+the unchanged ceiling; neither a default reduction nor a ceiling increase is
+needed. These are configuration allowances, not expected heap usage.
+
+| Default charge | Previous B | Discovery-inclusive B |
+| --- | ---: | ---: |
+| Pending-wide candidate allowance | 248,167,296 | Replaced by slots below |
+| Reconciler tracked paths and indexes | Included in provisional tracked allowance | 128,000,000 |
+| Pending and overflow slots | Included above | 112,520,448 |
+| Admission-group preflight | Included above | 2,621,440 |
+| Fixed and replacement scratch | Included above | 9,192 |
+| Scanner observations and identity scratch | Included above | 343,528 |
+| Producer and queued transport payloads | Included above | 5,480,448 |
+| Open-group reserve, including historical staging | 28,413,952 | 61,967,872 |
+| Durable checkpoint records | 700,930,000 | 700,930,000 |
+| Provisional tracked runtime allowance | 10,240,000 | 10,240,000 |
+| **Identity total** | **987,751,248** | **1,022,112,928** |
+
+Replacing only the old `T * 1024` term with `tracked` would instead give
+1,105,511,248 bytes (9,616 tracked files fit that intermediate formula).
+Adding the old standalone slots and fixed scratch to that intermediate sum
+would give 1,218,040,888 bytes. Neither scenario resolves ownership overlap.
+The implemented model replaces the pending-wide allowance, retains the
+tracked runtime reserve, and adds independently live allocations explicitly.
 
 | Owner and lifetime | Population and allowance |
 | --- | --- |
-| Scanner batch retains native paths and prefixes even while reconciliation borrows its observations. Identity rereads into separate reusable scratch. | `B * observation + F`. Scanner traversal, roots and filesystem scratch also enter whole-receiver qualification. |
-| Reconciler owns the distinguished binding, current minimum and previous alias. Dense slots, three worklists and five rounded ID/slot tables reserve capacity at construction. Indexes refer back to record keys. | `tracked`, including 512 bytes per configured record for metadata and spare buckets. |
-| Pending and overflow-sample slots copy scanner evidence. Refresh can grow each path and prefix buffer geometrically. Released slots retain their capacity. Offer selection stores slot indexes and identity borrows the selected evidence. | `slots` once for all `Q + O` slots. The old pending-wide candidate allowance is replaced. There is no independently owned pending-wide evidence vector or fingerprint-key inventory in this implementation. |
-| Rebind can allocate a replacement before releasing the old path. Batch preflight owns normalized incoming bindings, temporary membership tables, publication metadata and references while old bindings and slot evidence remain live. Publication moves the incoming bindings. | One `fixed_and_replacement`, plus `group_preflight` for up to `O` changes. Caller input and durable callback work have separate owners. |
-| Discovery-to-reader handoff can own transition payloads independently of the slots. | Reserve two additional batches of at most `O` owned observations (producer and one-slot channel). The existing open-group term retains its allowance for the consumed event copy. Keep tracked removal events and lease/locator metadata within the retained `T * 1024` allowance. |
-| Association can own a native path, advisory path and prefix. Prepared admissions can own both a register operation and a reader seed. Growth updates, encoded WAL staging, replay preflight and pending-write outcomes can coexist with retained state. | Preserve `O * (10 * F + 10 * P + 4096)`. The admission and growth groups are each capped by open files and tighter WAL limits. Add `O * M` for old fingerprints when staging touched durable records. |
-| The checkpoint table owns each record's fingerprint, advisory path and committed-frontier guard. Registration moves the decoded operation buffers into the staged record. Commit moves that record into the table. | `T * (M + P + 34 + 384)`. An incompatible record from an older configuration keeps its format-maximum allowance. |
-| Reader admission moves the seed's independently copied prefix into scheduler evidence. A refused seed still owns the buffer. | Charge the seed in the outstanding group and the admitted reader in the [reader table](#reader-table). The move allocates no second reader prefix. The reader-table estimate has its own admission calculation. |
+| [Scanner batch][scanner-storage] retains native paths and prefixes even while reconciliation borrows its observations. Identity rereads into separate reusable scratch. | `B * observation + F`. Scanner traversal, roots and filesystem scratch also enter whole-receiver qualification. |
+| [Reconciler][tracked-storage] owns the distinguished binding, current minimum and previous alias. Dense slots, three worklists and five rounded ID/slot tables reserve capacity at construction. Indexes refer back to record keys. | `tracked`, including 512 bytes per configured record for metadata and spare buckets. |
+| [Pending and overflow-sample slots][candidate-storage] copy scanner evidence. Refresh can grow each path and prefix buffer geometrically. Released slots retain their capacity. [Offers][borrowed-offers] store slot indexes and identity borrows the selected evidence. | `slots` once for all `Q + O` slots. The old pending-wide candidate allowance is replaced. There is no independently owned pending-wide evidence vector or fingerprint-key inventory in this implementation. |
+| Rebind can allocate a replacement before releasing the old path. [Batch preflight][admission-storage] owns normalized incoming bindings, temporary membership tables, publication metadata and references while old bindings and slot evidence remain live. Publication moves the incoming bindings. | One `fixed_and_replacement`, plus `group_preflight` for up to `O` changes. Caller input and durable callback work have separate owners. |
+| [Discovery-to-reader transport][worker-storage] can own transition payloads independently of the slots. | Reserve two additional batches of at most `O` owned observations (producer and one-slot channel). The existing open-group term retains its allowance for the consumed event copy. Keep tracked removal events and lease/locator metadata within the retained `T * 1024` allowance. |
+| [Association][association-storage] can own a native path, advisory path and prefix. [Prepared admissions][prepared-storage] can own both a register operation and a reader seed. Growth updates, encoded WAL staging, replay preflight and pending-write outcomes can coexist with retained state. | Preserve `O * (10 * F + 10 * P + 4096)`. The admission and growth groups are each capped by open files and tighter WAL limits. Add `O * M` for old fingerprints when staging touched durable records. |
+| The checkpoint table owns each record's fingerprint, advisory path and committed-frontier guard. [Replay preflight][checkpoint-storage] clones touched old records independently of the retained table; registration moves decoded operation buffers into staged records. Commit moves those records into the table. | `T * (M + P + 34 + 384)`. An incompatible record from an older configuration keeps its format-maximum allowance. The extra staging copy belongs to the open-group reserve, not a reduction of the retained charge. |
+| [Reader admission][reader-storage] moves the seed's independently copied prefix into scheduler evidence. A refused seed still owns the buffer. | Charge the seed in the outstanding group and the admitted reader in the [reader table](#reader-table). The move allocates no second reader prefix. The reader-table estimate has its own admission calculation (748,521,072 bytes at defaults); savings there cannot offset the identity ceiling. |
+
+The transport terms are a wiring contract, not an assertion that the generic
+worker channel enforces these payload bounds. Wiring must limit the observation
+queue to one batch, each owned batch to at most `O` observations, and outstanding
+association scans plus prepared or refused admissions to one open-file-bounded
+group. Split scanner deliveries when `O < B`; do not queue whole scanner
+batches under a smaller bound. Additional independently owned queues or groups
+require revised admission before they are introduced.
+
+Some previously accepted configurations now fail: with `T=11891`, `Q=1`,
+`O=512` and `F=1000`, the estimate increases from 886,177,103 to
+1,073,770,679 bytes. Reduce one of the configured population limits in the
+startup diagnostic. Empty checkpoints and short current paths do not change
+these bounds. A 100,000-file configuration already exceeded the old ceiling
+from its 7,009,300,000-byte checkpoint-record term alone.
 
 The [component fixture and measurements][discovery-heap] cover the reconciler.
 Integrated qualification must exercise the actual worker handoff under
@@ -73,6 +111,16 @@ backpressure, pending checkpoint writes, source and reader buffers, allocator
 overhead and process RSS alongside the other receiver components.
 
 [discovery-heap]: ../crates/core-nodes/src/receivers/filelog_receiver/docs/reconciliation.md#memory-accounting
+[scanner-storage]: ../crates/core-nodes/src/receivers/filelog_receiver/discovery/batch.rs#L16
+[tracked-storage]: ../crates/core-nodes/src/receivers/filelog_receiver/discovery/reconcile.rs#L480
+[candidate-storage]: ../crates/core-nodes/src/receivers/filelog_receiver/discovery/reconcile/candidates.rs#L123
+[borrowed-offers]: ../crates/core-nodes/src/receivers/filelog_receiver/discovery/reconcile/candidates.rs#L77
+[admission-storage]: ../crates/core-nodes/src/receivers/filelog_receiver/discovery/reconcile/admission.rs#L51
+[worker-storage]: ../crates/core-nodes/src/receivers/filelog_receiver/workers.rs#L121
+[association-storage]: ../crates/core-nodes/src/receivers/filelog_receiver/identity/association.rs#L40
+[prepared-storage]: ../crates/core-nodes/src/receivers/filelog_receiver/identity/mod.rs#L616
+[checkpoint-storage]: ../crates/filelog-checkpoint/src/replay.rs#L313
+[reader-storage]: ../crates/core-nodes/src/receivers/filelog_receiver/scheduler/mod.rs#L316
 
 ### Framer payload
 

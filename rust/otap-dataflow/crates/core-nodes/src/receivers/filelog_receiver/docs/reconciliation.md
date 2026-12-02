@@ -342,9 +342,11 @@ The constructor reserves slots and indexes even at sparse occupancy.
 the bounds when layouts, hash tables or the toolchain change.
 
 The isolated [DHAT fixture][fixture] uses a synchronous owner in a Linux test
-environment. The base was `5c17f106b55fc5b42d93777387c29862dec3c72f`, with
-Rust and Cargo 1.96.1, target `x86_64-unknown-linux-gnu`, default features and
-the debug test profile. From `rust/otap-dataflow` run:
+environment. The base was `5c17f106b55fc5b42d93777387c29862dec3c72f`; the
+discovery-inclusive estimator was introduced in
+`5ef010464ffb0eed228caed2aba2854505c37b10`. Measurements use the fixture in
+this change, Rust and Cargo 1.96.1, target `x86_64-unknown-linux-gnu`, default
+features and the debug test profile. From `rust/otap-dataflow` run:
 
 ```sh
 cargo test -p otel-arrow-dfe-core-nodes --test filelog_reconcile_memory -- --nocapture
@@ -374,6 +376,19 @@ Independent profilers isolate the long, short and candidate workloads.
 Within a workload the peak includes prior phases. Input paths, fingerprints and
 caller-owned publication storage are constructed before profiling. Each owner
 releases all measured heap on teardown. These are requested heap bytes.
+
+The unmodified base fixture already covered long aliases and both short-path
+churn cases. Its fresh baseline measured 126,745,280 live / 126,749,374 peak
+bytes for long aliases, 3,875,280 live bytes without bindings, and 3,995,280
+live bytes with populated indexes. The expanded fixture preserves those
+cases and adds construction, sparse occupancy, candidate growth/overflow,
+rebind, and grouped-publication measurements with independently isolated
+workload peaks.
+
+Older tracker figures (126,370,264 / 126,374,358 long-path live/peak bytes
+and 3,500,264 / 3,620,264 short-path live bytes) have unresolved revision and
+fixture provenance. They are not used to justify these coefficients. The
+fresh baseline replaces the earlier rounded 126.75 MB summary.
 
 [fixture]: ../../../../tests/filelog_reconcile_memory.rs
 
