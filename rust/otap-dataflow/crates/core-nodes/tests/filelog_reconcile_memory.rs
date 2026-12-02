@@ -290,6 +290,12 @@ fn candidates() {
         }
         assert_eq!(changes.len(), O);
         let full = sample("full-pending-and-overflow", r, limits);
+        // Reserved tracked slots must not hide excess candidate payload growth.
+        let slot_payload = (N + O) * 2 * (L + F);
+        assert!(
+            full.live <= empty.live + slot_payload,
+            "candidate payload exceeds its slot allowance"
+        );
         assert!(
             r.admit_batch(changes, |borrowed| {
                 assert_eq!(borrowed.len(), O);

@@ -342,11 +342,12 @@ The constructor reserves slots and indexes even at sparse occupancy.
 the bounds when layouts, hash tables or the toolchain change.
 
 The isolated [DHAT fixture][fixture] uses a synchronous owner in a Linux test
-environment. The base was `5c17f106b55fc5b42d93777387c29862dec3c72f`; the
-discovery-inclusive estimator was introduced in
-`5ef010464ffb0eed228caed2aba2854505c37b10`. Measurements use the fixture in
-this change, Rust and Cargo 1.96.1, target `x86_64-unknown-linux-gnu`, default
-features and the debug test profile. From `rust/otap-dataflow` run:
+environment. The recorded sources match revision
+`bf8fc525cb90001098648faaffdac6c15deb623f`, based on
+`5c17f106b55fc5b42d93777387c29862dec3c72f`. The measured fixture's SHA-256 is
+`5b90204c036e975880f7fde3e04bead0ce05a09529184b349c48367b0b20e688`.
+Measurements used Rust and Cargo 1.96.1, target `x86_64-unknown-linux-gnu`,
+default features and the debug test profile. From `rust/otap-dataflow` run:
 
 ```sh
 cargo test -p otel-arrow-dfe-core-nodes --test filelog_reconcile_memory -- --nocapture
@@ -375,7 +376,10 @@ later full offer group commits while the pending buffers are still allocated.
 Independent profilers isolate the long, short and candidate workloads.
 Within a workload the peak includes prior phases. Input paths, fingerprints and
 caller-owned publication storage are constructed before profiling. Each owner
-releases all measured heap on teardown. These are requested heap bytes.
+releases all measured heap on teardown. The candidate workload also bounds
+live growth above construction by `(pending + offers) * 2 * (L + F)`, so unused
+tracked-path allowance cannot hide excess candidate payload storage. These
+are requested heap bytes.
 
 The unmodified base fixture already covered long aliases and both short-path
 churn cases. Its fresh baseline measured 126,745,280 live / 126,749,374 peak
