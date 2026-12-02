@@ -26,41 +26,53 @@ file/recovery sums and prospective append increments remain checked.
 
 ### Candidate and identity reconciliation
 
-Let `P = 44 + ADVISORY_PATH_STORED_MAX_BYTES = 4140`, covering path kind,
-flags, full length, stored length, stored bytes, and full-path digest.
+Use the configured tracked-file count `T`, pending count `Q`, open-file count
+`O`, and selected fingerprint length `F`. The scanner supplies the internal
+native path limit `L = 4096` and observation batch size `B = 64`.
+The checkpoint advisory path has a different bound, `P = 4140`, including 44
+encoded bytes in addition to the stored suffix. Let `M = 65535` be the format
+maximum fingerprint length.
 
 ```text
-candidate_base =
-  (max_pending_candidates + max_open_files) *
-  (5 * fingerprint_bytes + 4 * P + 2048)
+tracked = T * (3 * L + 512)
+slots = (Q + O) * (2 * (L + F) + 512)
+group_preflight = O * (L + 1024)
+fixed_and_replacement = 4096 + L + F
+standalone = tracked + slots + group_preflight + fixed_and_replacement
 
-open_candidate_amplification =
-  max_open_files *
-  (10 * fingerprint_bytes + 10 * P + 4096)
-
-checkpoint_record_state =
-  max_tracked_files *
-  (FINGERPRINT_MAX_BYTES + P + 34 + 384)
-
-discovery_tracked_state =
-  max_tracked_files * 1024
-
+observation = L + F + 256
 identity_reconciliation =
-  candidate_base
-  + open_candidate_amplification
-  + checkpoint_record_state
-  + discovery_tracked_state
+    standalone
+  + B * observation + F
+  + 2 * O * observation
+  + O * (10 * F + 10 * P + 4096 + M)
+  + T * (M + P + 34 + 384)
+  + T * 1024
 ```
 
-`identity_reconciliation` must not exceed 1 GiB. Retained checkpoint and reader
-state uses the format maximum `FINGERPRINT_MAX_BYTES = 65535`, since records
-with incompatible profiles retain evidence from older configurations. Candidate
-and open-reader evidence uses the selected `fingerprint_bytes` window.
+The standalone constructor uses its supplied path, fingerprint and population
+limits. Both standalone construction and combined configuration admission accept
+equality at 1,073,741,824 bytes. At the defaults (`T=10000`, `Q=10000`, `O=512`,
+`F=1000`) standalone accounts for 243,151,080 bytes. The combined estimate is
+1,022,112,928 bytes, up from 987,751,248.
 
-The explicit 34-byte term is the committed-frontier guard. The coefficients
-cover simultaneously owned bounded inventories, fingerprint and path payload
-copies, update preflight, encoded transaction staging, applied-record scratch,
-maps, vectors, locators, allocation metadata, and removal-heavy event state.
+| Owner and lifetime | Population and allowance |
+| --- | --- |
+| Scanner batch retains native paths and prefixes even while reconciliation borrows its observations. Identity rereads into separate reusable scratch. | `B * observation + F`. Scanner traversal, roots and filesystem scratch also enter whole-receiver qualification. |
+| Reconciler owns the distinguished binding, current minimum and previous alias. Dense slots, three worklists and five rounded ID/slot tables reserve capacity at construction. Indexes refer back to record keys. | `tracked`, including 512 bytes per configured record for metadata and spare buckets. |
+| Pending and overflow-sample slots copy scanner evidence. Refresh can grow each path and prefix buffer geometrically. Released slots retain their capacity. Offer selection stores slot indexes and identity borrows the selected evidence. | `slots` once for all `Q + O` slots. The old pending-wide candidate allowance is replaced. There is no independently owned pending-wide evidence vector or fingerprint-key inventory in this implementation. |
+| Rebind can allocate a replacement before releasing the old path. Batch preflight owns normalized incoming bindings, temporary membership tables, publication metadata and references while old bindings and slot evidence remain live. Publication moves the incoming bindings. | One `fixed_and_replacement`, plus `group_preflight` for up to `O` changes. Caller input and durable callback work have separate owners. |
+| Discovery-to-reader handoff can own transition payloads independently of the slots. | Reserve two additional batches of at most `O` owned observations (producer and one-slot channel). The existing open-group term retains its allowance for the consumed event copy. Keep tracked removal events and lease/locator metadata within the retained `T * 1024` allowance. |
+| Association can own a native path, advisory path and prefix. Prepared admissions can own both a register operation and a reader seed. Growth updates, encoded WAL staging, replay preflight and pending-write outcomes can coexist with retained state. | Preserve `O * (10 * F + 10 * P + 4096)`. The admission and growth groups are each capped by open files and tighter WAL limits. Add `O * M` for old fingerprints when staging touched durable records. |
+| The checkpoint table owns each record's fingerprint, advisory path and committed-frontier guard. Registration moves the decoded operation buffers into the staged record. Commit moves that record into the table. | `T * (M + P + 34 + 384)`. An incompatible record from an older configuration keeps its format-maximum allowance. |
+| Reader admission moves the seed's independently copied prefix into scheduler evidence. A refused seed still owns the buffer. | Charge the seed in the outstanding group and the admitted reader in the [reader table](#reader-table). The move allocates no second reader prefix. The reader-table estimate has its own admission calculation. |
+
+The [component fixture and measurements][discovery-heap] cover the reconciler.
+Integrated qualification must exercise the actual worker handoff under
+backpressure, pending checkpoint writes, source and reader buffers, allocator
+overhead and process RSS alongside the other receiver components.
+
+[discovery-heap]: ../crates/core-nodes/src/receivers/filelog_receiver/docs/reconciliation.md#memory-accounting
 
 ### Framer payload
 

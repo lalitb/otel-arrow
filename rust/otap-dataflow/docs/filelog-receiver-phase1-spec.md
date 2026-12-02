@@ -1071,6 +1071,13 @@ unrelated file by presenting an old timestamp.
 | Resident tail handles | `max_open_files` |
 | Transient source opens | Two shared by discovery and reader reopens beyond the resident-handle pool |
 
+Filelog checks the configured populations together before startup. If the
+identity estimate exceeds 1 GiB, reduce `limits.max_tracked_files` for retained
+identities, `limits.max_pending_candidates` for pending discovery, or
+`limits.max_open_files` for concurrent offers and admissions. Short current
+paths and an empty checkpoint do not lower these configuration bounds. See the
+[admission formula](filelog-receiver-phase1-conformance.md#candidate-and-identity-reconciliation).
+
 The scanner never materializes the full filesystem match set. It keeps generation
 markers only for bounded tracked identities and retained pending candidates, while
 visiting other matches incrementally.

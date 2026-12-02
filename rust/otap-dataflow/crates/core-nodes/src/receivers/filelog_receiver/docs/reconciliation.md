@@ -336,12 +336,46 @@ so rotation/admission latency still needs integrated qualification.
 
 ### Memory accounting
 
-Explicit limits bound records, candidates, offers, paths and fingerprints.
-Construction checks arithmetic and a standalone 1 GiB guard. `retained_bytes`
-includes spare capacity; some table accounting depends on the pinned toolchain
-and must be rechecked on upgrades. It is not process RSS. The accepted integrated
-budget is unchanged; resolve [Task 36's memory proposal][memory] before wiring
-this representation into that budget.
+The constructor and configuration compiler share the [storage estimate][memory].
+The constructor reserves slots and indexes even at sparse occupancy.
+`retained_bytes` includes spare capacity and estimates table storage. Recheck
+the bounds when layouts, hash tables or the toolchain change.
+
+The isolated [DHAT fixture][fixture] uses a synchronous owner in a Linux test
+environment. The base was `5c17f106b55fc5b42d93777387c29862dec3c72f`, with
+Rust and Cargo 1.96.1, target `x86_64-unknown-linux-gnu`, default features and
+the debug test profile. From `rust/otap-dataflow` run:
+
+```sh
+cargo test -p otel-arrow-dfe-core-nodes --test filelog_reconcile_memory -- --nocapture
+```
+
+| Workload | Live B | Peak B | Retained estimate B | Allowance B |
+| --- | ---: | ---: | ---: | ---: |
+| 10,000 long bindings, two alias passes | 126,745,280 | 126,749,374 | 126,746,264 | 128,030,800 |
+| Publish 10,000 replacement bindings | 126,745,280 | 126,749,375 | 126,746,264 | 128,030,800 |
+| Locator-only churn | 3,875,280 | 3,875,280 | 3,876,264 | 5,216,242 |
+| Churn with populated binding and parent indexes | 3,995,280 | 3,995,280 | 3,996,264 | 6,086,416 |
+| Construct at default capacities | 6,678,896 | 6,678,896 | 6,679,880 | 243,151,080 |
+| One pending candidate | 6,683,989 | 6,683,989 | 6,684,973 | 243,151,080 |
+| Full pending and overflow sample | 113,754,128 | 113,754,128 | 113,755,112 | 243,151,080 |
+| Publish 512 admissions together | 115,850,768 | 115,959,408 | 115,851,752 | 243,151,080 |
+
+The alias workload uses 4,094- and 4,095-byte names and 16-byte fingerprints.
+Each short-path run replaces 40,000 IDs at a fixed occupancy of 10,000. Its
+path limit is 3 without bindings and 32 with bindings. Each tracked workload
+reserves one pending and one overflow slot. The candidate workload uses all
+10,000 pending slots, all 512 overflow slots and 1,024 overflow locators. It
+refreshes 999-byte prefixes to 1,000 bytes while replacing the path.
+During an incomplete pass all 512 offers come from the overflow sample. A
+later full offer group commits while the pending buffers are still allocated.
+
+Independent profilers isolate the long, short and candidate workloads.
+Within a workload the peak includes prior phases. Input paths, fingerprints and
+caller-owned publication storage are constructed before profiling. Each owner
+releases all measured heap on teardown. These are requested heap bytes.
+
+[fixture]: ../../../../tests/filelog_reconcile_memory.rs
 
 ## Validation and integration limits
 
@@ -357,12 +391,11 @@ for detailed invariants.
 This is not a registered receiver. Durable recovery, worker/channel wiring,
 retention, finalization and whole-receiver performance remain integration work.
 The lifecycle contract is #4443 at
-`d9781ee3f122647b050840f93869ea8bb068aa31`; it does not approve the separate memory
-allowance. Integrated accounting must include scanner, checkpoint, reader and
-transport storage without double counting.
+`d9781ee3f122647b050840f93869ea8bb068aa31`. Integrated measurements must include
+scanner, checkpoint, reader and transport storage.
 
 [architecture]: ../../../../../../docs/filelog-receiver.md#phase-1-architecture
-[memory]: reconciliation-memory-proposal.md
+[memory]: ../../../../../../docs/filelog-receiver-phase1-conformance.md#candidate-and-identity-reconciliation
 [bindings]: ../discovery/reconcile/bindings.rs
 [storage]: ../discovery/reconcile/storage.rs
 
