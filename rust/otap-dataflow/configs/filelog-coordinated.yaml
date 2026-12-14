@@ -1,0 +1,36 @@
+version: otel_dataflow/v1
+engine:
+  state_dir: '${env:FILELOG_DEMO_ROOT}/state'
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+groups:
+  default:
+    pipelines:
+      main:
+        nodes:
+          logs:
+            type: receiver:filelog
+            config:
+              include:
+                - '${env:FILELOG_DEMO_ROOT}/input/*.log'
+                - '${env:FILELOG_DEMO_ROOT}/input/app*.log'
+              discovery:
+                coordinated: true
+                reconcile_interval: 100ms
+              start_at: beginning
+              include_file_metadata: path
+              checkpoint:
+                id: demo
+                sync_interval: 0s
+          capture:
+            type: exporter:file
+            config:
+              path: '${env:FILELOG_DEMO_ROOT}/out-{signal}-{core_id}-{generation}.jsonl'
+              open_mode: append
+              durability: sync_data
+        connections:
+          - from: logs
+            to: capture
