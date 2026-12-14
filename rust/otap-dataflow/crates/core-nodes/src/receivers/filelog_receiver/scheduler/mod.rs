@@ -64,6 +64,7 @@ pub(crate) enum Fault {
 #[derive(Debug)]
 pub(crate) enum Reason {
     Progress,
+    IntakeClosed,
     Idle,
     Paused,
     Cancelled,
@@ -207,7 +208,7 @@ pub(crate) struct Scheduler<I: ReaderIo> {
     // prefixes. No reader is serviced until this bounded walk completes.
     selecting: Option<(usize, Option<(u64, usize)>)>,
     open_retry: Option<(Instant, u8)>,
-    source_reads_closed: bool,
+    drain_cursor: Option<usize>,
     sink_stopped: bool,
     rejected: Option<Output>,
     terminal: Option<Fault>,
@@ -582,7 +583,7 @@ impl<I: ReaderIo> Scheduler<I> {
             fingerprint_offset: 0,
             selecting: None,
             open_retry: None,
-            source_reads_closed: false,
+            drain_cursor: None,
             sink_stopped: false,
             rejected: None,
             terminal: None,
@@ -594,7 +595,10 @@ impl<I: ReaderIo> Scheduler<I> {
     /// Freeze each reader at its current read frontier. Existing framer input can
     /// still produce complete records while the worker drains an accepted batch.
     pub(crate) fn stop_source_reads(&mut self) {
-        self.source_reads_closed = true;
+        if self.drain_cursor.is_none() {
+            self.drain_cursor = Some(0);
+            self.clear_probe(None);
+        }
     }
 
     /// Explicit composition notification after batch resolution. Independent
@@ -688,6 +692,18 @@ impl<I: ReaderIo> Scheduler<I> {
         permission: Permission,
         sink: &mut impl BatchSink,
         wake: &Waker,
+        cancel: impl FnMut() -> bool,
+    ) -> Turn {
+        self.turn_with_intake(now, permission, sink, wake, || true, cancel)
+    }
+
+    pub(crate) fn turn_with_intake(
+        &mut self,
+        now: Instant,
+        permission: Permission,
+        sink: &mut impl BatchSink,
+        wake: &Waker,
+        mut admit: impl FnMut() -> bool,
         mut cancel: impl FnMut() -> bool,
     ) -> Turn {
         let mut turn = Turn {
@@ -721,6 +737,45 @@ impl<I: ReaderIo> Scheduler<I> {
             self.clear_probe(None);
             self.resources_changed();
             turn.reason = Reason::Paused;
+            return turn;
+        }
+        if let Some(mut id) = self.drain_cursor {
+            // Ordinary readiness queues describe future I/O. Drain instead
+            // visits the bounded reader table once, including evicted readers.
+            while id < self.readers.len() && turn.steps < self.limits.steps {
+                turn.steps += 1;
+                if self.readers[id]
+                    .as_ref()
+                    .is_some_and(|r| r.partial.is_some() && !r.needs_input)
+                {
+                    let mut reader = self.readers[id].take().expect("buffered reader");
+                    turn.key = Some(reader.key);
+                    let result = self.process_input(
+                        id,
+                        &mut reader,
+                        now,
+                        sink,
+                        &mut || false,
+                        &mut cancel,
+                        &mut turn,
+                    );
+                    self.readers[id] = Some(reader);
+                    turn.reason = match result {
+                        Ok(_) if sink.failed() => Reason::Terminal(Fault::SinkRejected),
+                        Ok(reason) => reason,
+                        Err(fault) => Reason::Terminal(fault),
+                    };
+                    self.sink_stopped = matches!(turn.reason, Reason::Paused);
+                    // Idle here means this reader, not the whole source, needs more input.
+                    self.drain_cursor = Some(id + usize::from(matches!(turn.reason, Reason::Idle)));
+                    return turn;
+                }
+                id += 1;
+            }
+            self.drain_cursor = Some(id);
+            if id < self.readers.len() {
+                turn.reason = Reason::Progress;
+            }
             return turn;
         }
         while turn.steps < self.limits.steps && self.selecting.is_none() && !self.probe_ready {
@@ -775,6 +830,13 @@ impl<I: ReaderIo> Scheduler<I> {
         turn.steps += 1;
         let mut reader = self.readers[id].take().expect("queued reader");
         turn.key = Some(reader.key);
+        // Decoding an owned remainder (even into many batches) does not
+        // enter admission. One grant check covers all source I/O in this turn.
+        let mut admitted = false;
+        let mut source_io = || {
+            admitted = admitted || admit();
+            admitted
+        };
         let reason = self.serve(
             id,
             &mut reader,
@@ -782,6 +844,7 @@ impl<I: ReaderIo> Scheduler<I> {
             now,
             sink,
             wake,
+            &mut source_io,
             &mut cancel,
             &mut turn,
         );
@@ -879,20 +942,17 @@ impl<I: ReaderIo> Scheduler<I> {
         now: Instant,
         sink: &mut impl BatchSink,
         wake: &Waker,
+        source_io: &mut dyn FnMut() -> bool,
         cancel: &mut dyn FnMut() -> bool,
         turn: &mut Turn,
     ) -> Result<Reason, Fault> {
-        if self.source_reads_closed
-            && (reader.needs_input
-                || reader.partial.is_none()
-                || reader.handle.is_none()
-                || reader.validation.is_some()
-                || reader.check_size)
-        {
-            return Ok(Reason::Idle);
-        }
         if sink.preflight(reader.key, reader.epoch) == Flow::Stop {
             return Ok(Reason::Paused);
+        }
+        if (reader.handle.is_none() || reader.check_size || reader.validation.is_some())
+            && !source_io()
+        {
+            return Ok(Reason::IntakeClosed);
         }
         if reader.handle.is_none() {
             if let Some((deadline, _)) = self.open_retry
@@ -1142,6 +1202,20 @@ impl<I: ReaderIo> Scheduler<I> {
             reader.needs_input = true;
         }
         self.touch(id, reader)?;
+        self.process_input(id, reader, now, sink, source_io, cancel, turn)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_input(
+        &mut self,
+        id: usize,
+        reader: &mut Reader<I::Handle>,
+        now: Instant,
+        sink: &mut impl BatchSink,
+        source_io: &mut dyn FnMut() -> bool,
+        cancel: &mut dyn FnMut() -> bool,
+        turn: &mut Turn,
+    ) -> Result<Reason, Fault> {
         // Process owned remainder first. Moving the Vec avoids copying it or
         // borrowing reader storage across a frame/slot transfer.
         let mut owned = std::mem::take(&mut reader.partial.as_mut().expect("slot").input);
@@ -1214,7 +1288,8 @@ impl<I: ReaderIo> Scheduler<I> {
                             break Err(Fault::SinkRejected);
                         }
                     };
-                    if complete
+                    if self.drain_cursor.is_none()
+                        && complete
                         && reader.service >= self.limits.read_bytes as u64
                         && !self.waiting.is_empty()
                     {
@@ -1242,7 +1317,7 @@ impl<I: ReaderIo> Scheduler<I> {
                 }
                 reader.needs_input = true;
             }
-            if self.source_reads_closed {
+            if self.drain_cursor.is_some() {
                 break Ok(Reason::Idle);
             }
             if read_once || turn.bytes == self.limits.read_bytes {
@@ -1259,6 +1334,9 @@ impl<I: ReaderIo> Scheduler<I> {
             }
             turn.steps += 1;
             let n = self.limits.read_bytes - turn.bytes;
+            if !source_io() {
+                break Ok(Reason::IntakeClosed);
+            }
             match self.io.read(
                 reader.handle.as_ref().expect("opened"),
                 reader.window.end,

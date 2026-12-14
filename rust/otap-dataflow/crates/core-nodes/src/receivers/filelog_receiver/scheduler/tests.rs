@@ -261,6 +261,82 @@ fn frames(s: &mut Scheduler<FakeIo>, sink: &mut Sink, count: usize, now: Instant
     }
     panic!("wanted {count} frames, got {}", sink.frames.len());
 }
+/// Scenario: fresh acquisition closes between two batches while the same reader retains complete frames.
+/// Guarantees: framing reaches the owned frontier without a new grant; the next read is refused before touching the source.
+#[test]
+fn owned_frames_do_not_reenter_source_admission() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"one\ntwo\nthree\n"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    frames(&mut s, &mut sink, 1, now);
+    let reads = s.io.reads;
+    sink.blocked = false;
+    s.resume_sink();
+    let mut requests = 0;
+    let turn = s.turn_with_intake(
+        now,
+        permission(),
+        &mut sink,
+        Waker::noop(),
+        || {
+            requests += 1;
+            false
+        },
+        || false,
+    );
+    assert!(matches!(turn.reason, Reason::IntakeClosed));
+    assert_eq!(requests, 1, "only new input requires admission");
+    assert_eq!(
+        sink.frames.iter().map(body).collect::<Vec<_>>(),
+        [b"one".as_slice(), b"two", b"three"]
+    );
+    assert_eq!(s.io.reads, reads);
+}
+
+/// Scenario: a reader's descriptor is evicted with validated source bytes still in its framing slot.
+/// Guarantees: drain emits the complete buffered peer record, without reopening, reading or treating the trailing partial as EOF.
+#[test]
+fn drain_evicted_buffer_without_reopen() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"one\ntwo\npart"],
+        64,
+        16,
+        1,
+        1,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    frames(&mut s, &mut sink, 1, now);
+    let stamp = s.readers[0].as_ref().unwrap().last_service;
+    s.evict_handle(stamp, 0);
+    assert_eq!(s.io.opens.get(), 0);
+    let reads = s.io.reads;
+    s.io.files[0].bytes.clear();
+    s.stop_source_reads();
+    sink.blocked = false;
+    s.resume_sink();
+    frames(&mut s, &mut sink, 2, now);
+    assert_eq!(body(&sink.frames[1]), b"two");
+    let turn = tick(&mut s, &mut sink, now);
+    assert!(matches!(turn.reason, Reason::Idle) && turn.key.is_none());
+    assert_eq!(s.io.opens.get(), 0);
+    assert_eq!(s.io.reads, reads);
+}
+
 fn park_at_eof(s: &mut Scheduler<FakeIo>, sink: &mut Sink, readers: usize, now: Instant) {
     for _ in 0..100 {
         if s.deadlines.len() == readers {
