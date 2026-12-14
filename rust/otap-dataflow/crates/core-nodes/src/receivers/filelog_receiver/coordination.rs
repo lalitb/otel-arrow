@@ -305,6 +305,10 @@ impl Session {
     pub(super) async fn release(&self) -> Result<(), CoordinatorError> {
         self.participant.released(&self.grant).await
     }
+
+    pub(super) fn into_participant(self) -> WorkParticipant<Protocol> {
+        self.participant
+    }
 }
 
 #[cfg(test)]

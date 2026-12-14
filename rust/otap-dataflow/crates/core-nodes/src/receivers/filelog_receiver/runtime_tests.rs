@@ -86,6 +86,8 @@ pub(super) enum DrainEvent {
         retry_at: Instant,
         checked_at: Instant,
     },
+    Retired,
+    IdleControl,
 }
 
 #[derive(Clone)]
@@ -2135,8 +2137,27 @@ fn coordinated_withdrawal_settles_open_batch() {
     let binding = pipeline.coordinator.as_ref().unwrap();
     assert_eq!(binding.status().revoking_assignments, 1);
     fixture.append(b"later\n");
-    pipeline.shutdown();
     held.reply.send(true).unwrap();
+    let mut events = pipeline.drain.clone();
+    let mut loss = binding.authority_loss();
+    futures::executor::block_on(async {
+        tokio::select! {
+            biased;
+            _ = loss.changed() => panic!("participant exit invalidated the domain on withdrawal"),
+            result = events.wait_for(|event| *event == DrainEvent::Retired) => {
+                let _ = result.expect("participant retired without controller shutdown");
+            }
+            _ = futures_timer::Delay::new(LIMIT) => panic!("singleton failed to retire"),
+        }
+    });
+    assert_eq!(binding.status().catalog_items, 0);
+    assert_eq!(binding.status().revoking_assignments, 0);
+    assert_eq!(binding.status().ready_participants, 1);
+    assert_eq!(fixture.saved_offset(), 6, "namespace released before idle");
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.expect_drain_event(DrainEvent::IdleControl);
+    assert!(!binding.status().stopped);
+    pipeline.shutdown();
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 6);
 }

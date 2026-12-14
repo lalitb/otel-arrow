@@ -22,7 +22,7 @@ use otel_arrow_dfe_engine::{
     state_dir::StateDirectory,
     terminal_state::TerminalState,
     wiring_contract::{OutputFanoutRule, TopicRequirements, WiringContract},
-    work_coordinator::WorkParticipant,
+    work_coordinator::{ParticipantEvent, WorkParticipant},
 };
 use otel_arrow_dfe_filelog_checkpoint::store::StateRoot;
 use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, pdata::OtapPdata};
@@ -148,6 +148,52 @@ impl local::Receiver<OtapPdata> for Receiver {
         mut control: local::ControlChannel<OtapPdata>,
         effects: local::EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, Error> {
+        if let Some(mut idle) = self.collect(&mut control, &effects).await? {
+            // Collection returned only after both joins and the release receipt.
+            // No worker channels, namespace lock or tickets survive into idle.
+            #[cfg(test)]
+            if let Some(p) = super::runtime_tests::probe() {
+                p.drain_event(super::runtime_tests::DrainEvent::Retired);
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    event = idle.recv() => match event {
+                        Ok(ParticipantEvent::Assignments(view)) if view.assignments.is_empty() => {}
+                        Ok(ParticipantEvent::CoordinatorNotice(())) => {}
+                        other => return Err(Error::ReceiverError {
+                            receiver: effects.receiver_id(), kind: ReceiverErrorKind::Other,
+                            error: other.err().map_or_else(|| "filelog does not support reassignment".into(), |e| e.to_string()),
+                            source_detail: String::new(),
+                        }),
+                    },
+                    msg = control.recv() => match msg? {
+                        NodeControlMsg::Shutdown { .. } => break,
+                        NodeControlMsg::DrainIngress { .. } => {
+                            effects.notify_receiver_drained().await?;
+                            break;
+                        }
+                        #[cfg(test)]
+                        NodeControlMsg::MemoryPressureChanged { .. } => {
+                            if let Some(p) = super::runtime_tests::probe() {
+                                p.drain_event(super::runtime_tests::DrainEvent::IdleControl);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(TerminalState::default())
+    }
+}
+
+impl Receiver {
+    async fn collect(
+        self: Box<Self>,
+        control: &mut local::ControlChannel<OtapPdata>,
+        effects: &local::EffectHandler<OtapPdata>,
+    ) -> Result<Option<WorkParticipant<Protocol>>, Error> {
         let error = |error: String| Error::ReceiverError {
             receiver: effects.receiver_id(),
             kind: ReceiverErrorKind::Other,
@@ -288,6 +334,7 @@ impl local::Receiver<OtapPdata> for Receiver {
         let mut pending_reply = None;
         let mut pending_drain = false;
         let mut revoked = false;
+        let mut engine_drain = false;
         let mut drain_until: Option<Instant> = None;
         let reactor = async {
             startup?;
@@ -318,8 +365,12 @@ impl local::Receiver<OtapPdata> for Receiver {
                         let (data, ack) = match message? {
                             NodeControlMsg::Shutdown { .. } => { draining = false; break; },
                             NodeControlMsg::DrainIngress { deadline, .. } => {
+                                engine_drain = true;
                                 if starting && session.is_some() {
                                     return Err(error("filelog coordinator startup interrupted".into()));
+                                }
+                                if session.is_some() {
+                                    let _ = pause_tx.send_replace(true);
                                 }
                                 if request_drain(&mut drain_until, drain_timeout, Some(deadline)) {
                                     draining = true;
@@ -336,7 +387,7 @@ impl local::Receiver<OtapPdata> for Receiver {
                             NodeControlMsg::MemoryPressureChanged { update } => {
                                 pressure.apply(update);
                                 let _ = pause_tx.send_if_modified(|paused| {
-                                    let next = revoked || pressure.should_shed_ingress();
+                                    let next = (draining && session.is_some()) || pressure.should_shed_ingress();
                                     let changed = next != *paused;
                                     *paused = next;
                                     changed
@@ -391,7 +442,7 @@ impl local::Receiver<OtapPdata> for Receiver {
                         };
                         sending = Some(attempt.correlation);
                         awaiting_reply = sending;
-                        send.set(Some(send_attempt(&effects, attempt, cancel.cancelled())));
+                        send.set(Some(send_attempt(effects, attempt, cancel.cancelled())));
                     }
                 }
             }
@@ -453,16 +504,15 @@ impl local::Receiver<OtapPdata> for Receiver {
                 ));
             }
             if revoked {
-                session
-                    .as_ref()
-                    .expect("coordinated")
-                    .release()
-                    .await
-                    .map_err(|e| error(e.to_string()))?;
+                let session = session.expect("coordinated");
+                session.release().await.map_err(|e| error(e.to_string()))?;
+                if !engine_drain {
+                    return Ok(Some(session.into_participant()));
+                }
             }
             effects.notify_receiver_drained().await?;
         }
-        Ok(TerminalState::default())
+        Ok(None)
     }
 }
 
