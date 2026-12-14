@@ -171,7 +171,7 @@ impl WorkCoordinator<Protocol> for Provider {
             }
             // This authenticates current admission in the *issuing* domain.
             // Issuer provenance relies on Session::connect using its own grant.
-            let _ticket = match grant.try_admit() {
+            let ticket = match grant.try_admit() {
                 Ok(ticket) => ticket,
                 Err(error) => {
                     let _ = started.send(Err(error));
@@ -179,9 +179,10 @@ impl WorkCoordinator<Protocol> for Provider {
                 }
             };
             let mut workers = HostWorkers(Workers::sharing(endpoint.observations.cancellation()));
-            if let Err(error) = workers
-                .0
-                .start_observed_discovery(joined, move |cancel| endpoint.run(cancel))
+            if let Err(error) = workers.0.start_observed_discovery(joined, move |cancel| {
+                let _ticket = ticket;
+                endpoint.run(cancel);
+            })
             {
                 break Err(CoordinatorError::Failed(error.to_string()));
             }
@@ -372,8 +373,9 @@ mod tests {
                     generation: 1,
                     nonce: 1,
                 };
-                let declaration = CoordinatorDeclaration::new::<Protocol, _>(ROLE, || {
-                    Box::new(Provider { control: None })
+                let (withdraw, commands) = flume::bounded(1);
+                let declaration = CoordinatorDeclaration::new::<Protocol, _>(ROLE, move || {
+                    Box::new(Provider { control: Some(commands) })
                 });
                 let (binding, task) = declaration
                     .prepare(
@@ -402,7 +404,7 @@ mod tests {
                         }
                     }
                 };
-                let session = Session { participant, grant };
+                let mut session = Session { participant, grant };
                 let workers = Workers::new(timeout).unwrap();
                 let connect = || {
                     let (endpoint, setup) = endpoint(workers.cancellation());
@@ -419,6 +421,10 @@ mod tests {
                     duplicate.await.unwrap(),
                     Err(CoordinatorError::Stale)
                 ));
+                withdraw.send(TestControl::Withdraw).unwrap();
+                session.revoked().await.unwrap();
+                // No read worker was started. Only discovery can prevent retirement.
+                assert!(session.release().await.is_err(), "live scanner lost its admission ticket");
                 let _ = workers.cancellation().cancel();
                 assert_eq!(
                     joined.await.unwrap(),
@@ -427,6 +433,8 @@ mod tests {
                     }
                 );
                 assert!(setup.is_closed());
+                session.release().await.unwrap();
+                assert_eq!(binding.status().catalog_items, 0);
                 assert!(!binding.status().stopped);
                 binding.begin_shutdown();
                 drop(session);
