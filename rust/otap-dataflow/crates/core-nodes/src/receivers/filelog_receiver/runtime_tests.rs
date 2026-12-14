@@ -247,6 +247,7 @@ static CONTROLLED: ExporterFactory<OtapPdata> = ExporterFactory {
         ))
     },
     context_declarations: None,
+    work_coordinators: None,
     wiring_contract: WiringContract::UNRESTRICTED,
     validate_config: |_| Ok(()),
 };

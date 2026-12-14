@@ -102,6 +102,7 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
         .with_startup_readiness())
     },
     context_declarations: None,
+    work_coordinators: None,
     wiring_contract: WiringContract {
         topic_requirements: TopicRequirements::SUBSCRIBER_ACK
             .union(TopicRequirements::SINGLE_SUBSCRIBER),
