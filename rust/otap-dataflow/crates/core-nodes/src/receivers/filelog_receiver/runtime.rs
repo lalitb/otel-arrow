@@ -288,7 +288,7 @@ impl local::Receiver<OtapPdata> for Receiver {
         let mut pending_reply = None;
         let mut pending_drain = false;
         let mut revoked = false;
-        let mut drain_until: Option<std::time::Instant> = None;
+        let mut drain_until: Option<Instant> = None;
         let reactor = async {
             startup?;
             loop {
