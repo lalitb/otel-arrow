@@ -74,6 +74,10 @@ struct Harness {
 
 impl Harness {
     async fn start(cores: usize, limits: CoordinatorLimits) -> Self {
+        Self::start_at(key(), cores, limits).await
+    }
+
+    async fn start_at(key: CoordinatorKey, cores: usize, limits: CoordinatorLimits) -> Self {
         let (commands, rx) = mpsc::channel(8);
         let (initialized, init_rx) = oneshot::channel();
         let mut declaration = CoordinatorDeclaration::new::<Targets, _>("targets", move || {
@@ -86,7 +90,7 @@ impl Harness {
         let (errors_tx, errors) = mpsc::unbounded_channel();
         let (binding, task) = declaration
             .prepare(
-                key(),
+                key,
                 (0..cores).map(session).collect(),
                 Arc::new(move |error| {
                     let _ = errors_tx.send(error);
@@ -196,6 +200,59 @@ async fn activate(participant: &mut WorkParticipant<Targets>) -> AssignmentGrant
     let grant = accept_offer(participant).await;
     participant.activated(&grant).await.expect("install grant");
     grant
+}
+
+/// Scenario: two nodes on the same core publish the same logical work ID in independent Basic hosts.
+/// Guarantees: request sessions can match across hosts; activation and admission belong only to the issuing host.
+#[tokio::test]
+async fn request_session_is_not_grant_provenance() {
+    bounded(async {
+        let a = Harness::start(1, CoordinatorLimits::default()).await;
+        let b = Harness::start_at(
+            CoordinatorKey {
+                node_id: "other-source".into(),
+                ..key()
+            },
+            1,
+            CoordinatorLimits::default(),
+        )
+        .await;
+        let mut pa = a.participant(0);
+        let mut pb = b.participant(0);
+        for (host, p) in [(&a, &pa), (&b, &pb)] {
+            host.catalog(&["source"]).await.expect("singleton catalog");
+            p.ready_for_assignments().await.expect("participant ready");
+        }
+        let ga = activate(&mut pa).await;
+        let gb = accept_offer(&mut pb).await;
+        assert_ne!(ga.identity().incarnation, gb.identity().incarnation);
+        assert_eq!(ga.identity().work_id, gb.identity().work_id);
+        assert_eq!(ga.identity().term, gb.identity().term);
+
+        pb.request("ready".into())
+            .expect("metadata is not admission");
+        let (tx, rx) = oneshot::channel();
+        b.commands.send(Command::Request(tx)).await.unwrap();
+        let (sender, _) = rx.await.expect("provider received metadata");
+        assert_eq!(sender, ga.identity().session);
+        assert_eq!(sender, gb.identity().session);
+        assert!(ga.try_admit().is_ok());
+        assert!(matches!(gb.try_admit(), Err(CoordinatorError::Stale)));
+        assert!(matches!(
+            pb.activated(&ga).await,
+            Err(CoordinatorError::Stale)
+        ));
+        pb.activated(&gb).await.expect("install local grant");
+
+        b.binding.begin_shutdown();
+        assert!(gb.try_admit().is_err());
+        assert!(ga.try_admit().is_ok());
+        a.binding.begin_shutdown();
+        drop((pa, pb));
+        a.finish().await;
+        b.finish().await;
+    })
+    .await;
 }
 
 /// Scenario: discovery supplies four targets to a fixed two-instance fleet.
