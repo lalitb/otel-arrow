@@ -33,9 +33,6 @@ pub(crate) trait RetainedBatch {
     type Error: std::error::Error + Send + Sync + 'static;
     fn failure(&self) -> Option<Self::Error>;
     fn retained(&self) -> Option<BatchView<'_>>;
-    fn progress_authorized(&self) -> bool {
-        true
-    }
     fn release_applied(
         &mut self,
         applied: &[cp::UpdateProgress],
@@ -180,6 +177,8 @@ enum Phase {
 /// No timers, channel queues or per-attempt history are allocated here. The host
 /// services `next_deadline` even when sources are idle and gates reads on `builder_mut`.
 pub(crate) struct Delivery<B> {
+    #[cfg(all(test, feature = "experimental-filelog"))]
+    pub(super) before_append: Option<Box<dyn FnOnce()>>,
     builder: B,
     phase: Phase,
     draining: bool,
@@ -204,6 +203,8 @@ impl<B: RetainedBatch> Delivery<B> {
             return Err(DeliveryError::UnsupportedLossPolicy);
         }
         Ok(Self {
+            #[cfg(all(test, feature = "experimental-filelog"))]
+            before_append: None,
             builder,
             phase: Phase::Idle,
             draining: false,
@@ -445,10 +446,11 @@ impl<B: RetainedBatch> Delivery<B> {
     /// Append once after authorization, or resolve exactly that pending append.
     /// Applied progress is returned for scheduler evidence refresh before resumption.
     /// Only terminal outcomes return Err; recoverable failures preserve their cause.
-    pub fn checkpoint(
+    pub fn checkpoint_with_authority(
         &mut self,
         owner: &mut IdentityOwner,
         now: Instant,
+        progress_authorized: impl FnOnce() -> bool,
     ) -> Result<CheckpointOutcome, DeliveryError> {
         if self.is_stopped() {
             return Ok(CheckpointOutcome::NotReady);
@@ -497,7 +499,11 @@ impl<B: RetainedBatch> Delivery<B> {
                 .cloned()
                 .map(cp::Operation::UpdateProgress)
                 .collect();
-            if !self.builder.progress_authorized() {
+            #[cfg(all(test, feature = "experimental-filelog"))]
+            if let Some(gate) = self.before_append.take() {
+                gate();
+            }
+            if !progress_authorized() {
                 self.cancel();
                 return Ok(CheckpointOutcome::NotReady);
             }
@@ -533,6 +539,15 @@ impl<B: RetainedBatch> Delivery<B> {
             }
             Err(error) => self.fail(error.into()),
         }
+    }
+
+    #[cfg(test)]
+    pub fn checkpoint(
+        &mut self,
+        owner: &mut IdentityOwner,
+        now: Instant,
+    ) -> Result<CheckpointOutcome, DeliveryError> {
+        self.checkpoint_with_authority(owner, now, || true)
     }
 
     /// Observe host-owned work even without a due sync, and resolve only growth

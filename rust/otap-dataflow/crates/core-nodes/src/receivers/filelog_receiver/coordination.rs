@@ -191,43 +191,50 @@ pub(super) struct Session {
     grant: AssignmentGrant,
 }
 
-pub(super) struct BatchAdmission {
+/// A finite acquisition operation, separate from the namespace worker's
+/// reservation for processing and delivering bytes it already owns.
+pub(super) struct SourceBurst {
     grant: AssignmentGrant,
-    current: Option<AdmissionTicket>,
-    carry: Option<AdmissionTicket>,
+    ticket: Option<AdmissionTicket>,
+    remaining: u8,
     pub(super) closed: bool,
 }
 
-impl BatchAdmission {
+impl SourceBurst {
     pub(super) fn new(grant: AssignmentGrant) -> Self {
         Self {
             grant,
-            current: None,
-            carry: None,
+            ticket: None,
+            remaining: 0,
             closed: false,
         }
     }
 
-    pub(super) fn begin(&mut self, carry: bool) -> bool {
-        let Ok(ticket) = self.grant.try_admit() else {
-            self.closed = true;
-            return false;
-        };
-        let slot = if carry {
-            &mut self.carry
-        } else {
-            &mut self.current
-        };
-        debug_assert!(slot.is_none());
-        *slot = Some(ticket);
-        true
+    pub(super) fn admit_turn(&mut self) -> Result<bool, CoordinatorError> {
+        if self.closed {
+            return Ok(false);
+        }
+        if self.remaining == 0 {
+            self.end();
+            match self.grant.try_admit() {
+                Ok(ticket) => self.ticket = Some(ticket),
+                Err(CoordinatorError::Stale) => {
+                    self.closed = true;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+            // Amortize admission across at most 16 immediately runnable,
+            // independently bounded read/identity turns, never across an idle wait.
+            self.remaining = 16;
+        }
+        self.remaining -= 1;
+        Ok(true)
     }
 
-    pub(super) fn applied(&mut self) {
-        self.current = self.carry.take();
-    }
-    pub(super) fn valid_current(&self) -> bool {
-        self.current.as_ref().is_some_and(AdmissionTicket::is_valid)
+    pub(super) fn end(&mut self) {
+        self.ticket = None;
+        self.remaining = 0;
     }
 }
 

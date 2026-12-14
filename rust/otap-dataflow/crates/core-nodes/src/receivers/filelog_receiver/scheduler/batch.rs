@@ -274,9 +274,7 @@ impl<C: Fn() -> Instant> BatchSink for Batcher<C> {
                 Ok(flow)
             }
             Err(rejected) => {
-                if !self.builder.admission_closed() {
-                    self.failure = Some(rejected.error);
-                }
+                self.failure = Some(rejected.error);
                 let record = rejected.record;
                 Err(Rejected {
                     output: Output {
@@ -311,14 +309,6 @@ impl<C: Fn() -> Instant> BatchSink for Batcher<C> {
 
 impl<C: Fn() -> Instant> RetainedBatch for Batcher<C> {
     type Error = BatchError;
-
-    fn progress_authorized(&self) -> bool {
-        #[cfg(feature = "experimental-filelog")]
-        if let Some(admission) = &self.builder.admission {
-            return admission.valid_current();
-        }
-        true
-    }
 
     fn failure(&self) -> Option<BatchError> {
         Batcher::failure(self).cloned()

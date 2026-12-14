@@ -55,6 +55,13 @@ use tokio::sync::oneshot;
 
 const LIMIT: Duration = Duration::from_secs(60);
 type AdmissionGate = flume::Sender<flume::Sender<()>>;
+
+pub(super) fn at_append(gate: AdmissionGate) {
+    let (release, wait) = flume::bounded(1);
+    gate.send(release).expect("authorized append observer");
+    wait.recv_timeout(LIMIT)
+        .expect("resume at progress authority check");
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AdmissionStage {
     Advance,
@@ -105,6 +112,7 @@ pub(super) struct SyncClock {
 
 #[derive(Clone)]
 pub(super) struct Probe {
+    pub(super) append_gate: Option<AdmissionGate>,
     panic_discovery: Arc<AtomicBool>,
     pub(super) provider_control: flume::Receiver<super::coordination::TestControl>,
     fail_on_lock: Option<flume::Sender<super::coordination::TestControl>>,
@@ -357,6 +365,7 @@ impl Exporter<OtapPdata> for Controlled {
 }
 
 struct Fixture {
+    append_gate: Option<AdmissionGate>,
     panic_discovery: Arc<AtomicBool>,
     fail_on_lock: bool,
     initial_pressure: MemoryPressureLevel,
@@ -391,6 +400,7 @@ impl Fixture {
         });
         Self {
             fail_on_lock: false,
+            append_gate: None,
             panic_discovery: Arc::default(),
             initial_pressure: MemoryPressureLevel::Normal,
             registration_fault: None,
@@ -588,6 +598,7 @@ impl Pipeline {
         let (publication_drain, publication_drain_rx) = flume::bounded(1);
         let (provider_control, provider_commands) = flume::bounded(1);
         let probe = Probe {
+            append_gate: fixture.append_gate.clone(),
             panic_discovery: fixture.panic_discovery.clone(),
             provider_control: provider_commands,
             fail_on_lock: fixture.fail_on_lock.then(|| provider_control.clone()),
@@ -2114,6 +2125,38 @@ fn coordinated_loss_replays_partial_line_after_late_ack() {
     assert_eq!(fixture.saved_offset(), 6);
 }
 
+/// Scenario: a real matching Ack authorized a fresh append, but the coordinator loses authority at that boundary.
+/// Guarantees: the final progress check rejects the write; reopening sees byte zero and a new session replays and commits.
+#[test]
+fn coordinated_loss_before_authorized_append() {
+    let mut fixture = Fixture::new(b"first\n");
+    fixture.config["discovery"]["coordinated"] = true.into();
+    let (gate, authorized) = flume::bounded(1);
+    fixture.append_gate = Some(gate);
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.next("first").reply.send(true).unwrap();
+    let resume = authorized
+        .recv_timeout(LIMIT)
+        .expect("matching Ack reached fresh WAL append");
+    let binding = pipeline.coordinator.as_ref().unwrap();
+    binding.stop();
+    assert!(binding.status().stopped);
+    resume.send(()).unwrap();
+    assert!(pipeline.join_result().is_err());
+    assert_eq!(
+        fixture.saved_offset(),
+        0,
+        "invalidated Ack appended fresh progress"
+    );
+    fixture.append_gate = None;
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("first").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 6);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 6);
+}
+
 /// Scenario: a catalog withdrawal closes admission while the first record is in an open batch.
 /// Guarantees: revocation seals that batch, waits for its real Ack and both native joins, and does not read later bytes.
 #[test]
@@ -2163,11 +2206,11 @@ fn coordinated_withdrawal_settles_open_batch() {
 }
 
 /// Scenario: a size-limited batch holds one record and an already-admitted carry-over when admission closes.
-/// Guarantees: each batch can settle its own Ack after closure, but buffered bytes for a third batch replay on restart.
+/// Guarantees: even after unlink, every complete buffered record drains through Ack; a partial line and new bytes do not.
 #[test]
-fn coordinated_drain_preserves_admitted_carry_only() {
+fn coordinated_drain_preserves_unlinked_buffered_input() {
     let tail = "x".repeat(60);
-    let mut fixture = Fixture::new(format!("0123456789\n{tail}\nthird\n").as_bytes());
+    let mut fixture = Fixture::new(format!("0123456789\n{tail}\nthird\npart").as_bytes());
     fixture.config["discovery"]["coordinated"] = true.into();
     fixture.config["framing"] = serde_json::json!({
         "max_line_bytes": 64, "max_record_bytes": 64, "max_log_size_behavior": "truncate"
@@ -2177,21 +2220,49 @@ fn coordinated_drain_preserves_admitted_carry_only() {
     let pipeline = Pipeline::start(&fixture, None);
     let first = pipeline.next("0123456789");
     assert_eq!(pipeline.snapshot(), (0, 2), "carry accepted before closure");
+    let mut writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    std::fs::remove_file(&fixture.path).unwrap();
     pipeline.shutdown();
     pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    writer.write_all(b"ial\nlater\n").unwrap();
+    drop(writer);
     first.reply.send(true).unwrap();
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 11);
     pipeline.next(&tail).reply.send(true).unwrap();
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 72);
+    pipeline.next("third").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 78);
     pipeline.join();
-    assert_eq!(fixture.saved_offset(), 72);
-    fixture.config["batch"]["max_records"] = 1.into();
+    assert!(!fixture.path.exists());
+    assert_eq!(fixture.saved_offset(), 78);
+}
+
+/// Scenario: an end-delimited group and an unterminated group are buffered behind a held Ack at engine drain.
+/// Guarantees: drain emits the complete buffered group but does not read a later delimiter or force-flush a partial group.
+#[test]
+fn coordinated_drain_preserves_multiline_frontier() {
+    let mut fixture = Fixture::new(b"a\nEND\nb\nc\nEND\npending\n");
+    fixture.config["discovery"]["coordinated"] = true.into();
+    fixture.config["framing"] = serde_json::json!({"multiline":{"line_end_pattern":"^END$"}});
+    let pipeline = Pipeline::start(&fixture, None);
+    let held = pipeline.next("a\nEND");
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    fixture.append(b"END\n");
+    held.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.next("b\nc\nEND").reply.send(true).unwrap();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 14);
     let restarted = Pipeline::start(&fixture, None);
-    restarted.next("third").reply.send(true).unwrap();
-    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 78);
+    restarted.next("pending\nEND").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 26);
     restarted.shutdown();
     restarted.join();
-    assert_eq!(fixture.saved_offset(), 78);
+    assert_eq!(fixture.saved_offset(), 26);
 }
 
 /// Scenario: a second owner holds the namespace when the activated receiver starts and the provider fails.
@@ -2346,17 +2417,20 @@ fn deferred_candidate_is_rediscovered() {
 /// Guarantees: drain publishes the buffered second frame and commits both replies without reading later appends.
 #[test]
 fn drain_processes_buffered_frames() {
-    let fixture = Fixture::new(b"one\ntwo\n");
-    let pipeline = Pipeline::start(&fixture, None);
-    let first = pipeline.next("one");
-    pipeline.shutdown();
-    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
-    fixture.append(b"three\n");
-    first.reply.send(true).unwrap();
-    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
-    pipeline.next("two").reply.send(true).unwrap();
-    pipeline.join();
-    assert_eq!(fixture.saved_offset(), 8);
+    for coordinated in [false, true] {
+        let mut fixture = Fixture::new(b"one\ntwo\n");
+        fixture.config["discovery"]["coordinated"] = coordinated.into();
+        let pipeline = Pipeline::start(&fixture, None);
+        let first = pipeline.next("one");
+        pipeline.shutdown();
+        pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+        fixture.append(b"three\n");
+        first.reply.send(true).unwrap();
+        assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+        pipeline.next("two").reply.send(true).unwrap();
+        pipeline.join();
+        assert_eq!(fixture.saved_offset(), 8);
+    }
 }
 
 type AdmissionControl = (AdmissionGate, flume::Receiver<flume::Sender<()>>);
@@ -2487,99 +2561,108 @@ fn assert_buffered_pair(
 /// Guarantees: per-reader idle cannot finish receiver drain; all buffered records are acknowledged, and later appends remain unread.
 #[test]
 fn drain_multi_file_idle_reader_preserves_buffered_peer() {
-    let mut fixture = buffered_drain_fixture(1);
-    let clock = fixture.clock();
-    let (pipeline, peer) = start_empty_drain_pair(&fixture, None);
-    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
-    append_file(&peer, &utf16_bytes("b\n"));
-    clock.send_modify(|now| *now += Duration::from_secs(1));
-    let short = pipeline.next("b");
-    pipeline.shutdown();
-    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
-    fixture.append(&utf16_bytes("after-drain\n"));
-    append_file(&peer, &utf16_bytes("after-drain\n"));
-    short.reply.send(true).unwrap();
-    let rows = collect_drained_rows(pipeline, short.rows);
-    assert_buffered_pair(&fixture, &peer, rows, None);
+    for coordinated in [false, true] {
+        let mut fixture = buffered_drain_fixture(1);
+        fixture.config["discovery"]["coordinated"] = coordinated.into();
+        let clock = fixture.clock();
+        let (pipeline, peer) = start_empty_drain_pair(&fixture, None);
+        fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+        append_file(&peer, &utf16_bytes("b\n"));
+        clock.send_modify(|now| *now += Duration::from_secs(1));
+        let short = pipeline.next("b");
+        pipeline.shutdown();
+        pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+        fixture.append(&utf16_bytes("after-drain\n"));
+        append_file(&peer, &utf16_bytes("after-drain\n"));
+        short.reply.send(true).unwrap();
+        let rows = collect_drained_rows(pipeline, short.rows);
+        assert_buffered_pair(&fixture, &peer, rows, None);
+    }
 }
 
 /// Scenario: publication is gated with a Ready admission while two admitted readers already own source bytes.
 /// Guarantees: Drain handled inside publication discards the uncommitted candidate and drains the existing peer without reading post-drain appends.
 #[test]
 fn drain_multi_file_publication_discards_ready_admission() {
-    let mut fixture = buffered_drain_fixture(2);
-    fixture.retain_unrelated(130);
-    let (publication, published) = flume::bounded(1);
-    fixture.publication_gate = Some(publication);
-    let clock = fixture.clock();
-    let admission = flume::bounded(1);
-    let (pipeline, peer) = start_empty_drain_pair(&fixture, Some(&admission));
-    let candidate = fixture.temp.path().join("candidate.log");
-    std::fs::write(&candidate, utf16_bytes("c\n")).unwrap();
-    let prepare = admission
-        .1
-        .recv_timeout(LIMIT)
-        .expect("candidate preparation");
-    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
-    append_file(&peer, &utf16_bytes("b\n"));
-    clock.send_modify(|now| *now += Duration::from_secs(1));
-    let admissions = continue_admissions(admission);
-    prepare.send(()).unwrap();
-    let publish = published
-        .recv_timeout(LIMIT)
-        .expect("Ready admission at publication");
-    pipeline.shutdown();
-    pipeline.expect_drain_event(DrainEvent::Queued);
-    publish.send(()).unwrap();
-    pipeline
-        .publication_drain
-        .recv_timeout(LIMIT)
-        .expect("Drain processed in publication");
-    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
-    for path in [&fixture.path, &peer, &candidate] {
-        append_file(path, &utf16_bytes("after-drain\n"));
+    for coordinated in [false, true] {
+        let mut fixture = buffered_drain_fixture(2);
+        fixture.config["discovery"]["coordinated"] = coordinated.into();
+        fixture.retain_unrelated(130);
+        let (publication, published) = flume::bounded(1);
+        fixture.publication_gate = Some(publication);
+        let clock = fixture.clock();
+        let admission = flume::bounded(1);
+        let (pipeline, peer) = start_empty_drain_pair(&fixture, Some(&admission));
+        let candidate = fixture.temp.path().join("candidate.log");
+        std::fs::write(&candidate, utf16_bytes("c\n")).unwrap();
+        let prepare = admission
+            .1
+            .recv_timeout(LIMIT)
+            .expect("candidate preparation");
+        fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+        append_file(&peer, &utf16_bytes("b\n"));
+        clock.send_modify(|now| *now += Duration::from_secs(1));
+        let admissions = continue_admissions(admission);
+        prepare.send(()).unwrap();
+        let publish = published
+            .recv_timeout(LIMIT)
+            .expect("Ready admission at publication");
+        pipeline.shutdown();
+        pipeline.expect_drain_event(DrainEvent::Queued);
+        publish.send(()).unwrap();
+        pipeline
+            .publication_drain
+            .recv_timeout(LIMIT)
+            .expect("Drain processed in publication");
+        pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+        for path in [&fixture.path, &peer, &candidate] {
+            append_file(path, &utf16_bytes("after-drain\n"));
+        }
+        let rows = collect_drained_rows(pipeline, Vec::new());
+        admissions.join().unwrap();
+        assert_buffered_pair(&fixture, &peer, rows, None);
     }
-    let rows = collect_drained_rows(pipeline, Vec::new());
-    admissions.join().unwrap();
-    assert_buffered_pair(&fixture, &peer, rows, None);
 }
 
 /// Scenario: a later candidate's partial registration write is pending while an admitted reader still owns a complete buffered record.
 /// Guarantees: Drain settles registration at zero, then drains existing readers instead of returning early; no post-drain append is read.
 #[test]
 fn drain_multi_file_registration_repair_preserves_buffered_peer() {
-    let mut fixture = buffered_drain_fixture(2);
-    fixture.retain_unrelated(130);
-    let candidate = fixture.temp.path().join("candidate.log");
-    let (fault, pending) = flume::bounded(1);
-    fixture.registration_fault = Some(RegistrationFault::AtPath(candidate.clone(), fault));
-    fixture.config["retry"]["max_backoff"] = "1h".into();
-    let clock = fixture.clock();
-    let admission = flume::bounded(1);
-    let (pipeline, peer) = start_empty_drain_pair(&fixture, Some(&admission));
-    std::fs::write(&candidate, utf16_bytes("c\n")).unwrap();
-    let prepare = admission
-        .1
-        .recv_timeout(LIMIT)
-        .expect("candidate preparation");
-    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
-    append_file(&peer, &utf16_bytes("b\n"));
-    clock.send_modify(|now| *now += Duration::from_secs(1));
-    let admissions = continue_admissions(admission);
-    prepare.send(()).unwrap();
-    let short = pipeline.next("b");
-    short.reply.send(true).unwrap();
-    pending
-        .recv_timeout(LIMIT)
-        .expect("later registration write pending");
-    pipeline.shutdown();
-    pipeline.expect_drain_event(DrainEvent::Queued);
-    for path in [&fixture.path, &peer, &candidate] {
-        append_file(path, &utf16_bytes("after-drain\n"));
+    for coordinated in [false, true] {
+        let mut fixture = buffered_drain_fixture(2);
+        fixture.config["discovery"]["coordinated"] = coordinated.into();
+        fixture.retain_unrelated(130);
+        let candidate = fixture.temp.path().join("candidate.log");
+        let (fault, pending) = flume::bounded(1);
+        fixture.registration_fault = Some(RegistrationFault::AtPath(candidate.clone(), fault));
+        fixture.config["retry"]["max_backoff"] = "1h".into();
+        let clock = fixture.clock();
+        let admission = flume::bounded(1);
+        let (pipeline, peer) = start_empty_drain_pair(&fixture, Some(&admission));
+        std::fs::write(&candidate, utf16_bytes("c\n")).unwrap();
+        let prepare = admission
+            .1
+            .recv_timeout(LIMIT)
+            .expect("candidate preparation");
+        fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+        append_file(&peer, &utf16_bytes("b\n"));
+        clock.send_modify(|now| *now += Duration::from_secs(1));
+        let admissions = continue_admissions(admission);
+        prepare.send(()).unwrap();
+        let short = pipeline.next("b");
+        short.reply.send(true).unwrap();
+        pending
+            .recv_timeout(LIMIT)
+            .expect("later registration write pending");
+        pipeline.shutdown();
+        pipeline.expect_drain_event(DrainEvent::Queued);
+        for path in [&fixture.path, &peer, &candidate] {
+            append_file(path, &utf16_bytes("after-drain\n"));
+        }
+        let rows = collect_drained_rows(pipeline, short.rows);
+        admissions.join().unwrap();
+        assert_buffered_pair(&fixture, &peer, rows, Some(&candidate));
     }
-    let rows = collect_drained_rows(pipeline, short.rows);
-    admissions.join().unwrap();
-    assert_buffered_pair(&fixture, &peer, rows, Some(&candidate));
 }
 
 /// Scenario: drain interrupts a pending quarantine write while an admitted reader owns a complete buffered UTF-16 record.
@@ -2658,22 +2741,25 @@ fn admission_containment_pending_quarantine_drain() {
 /// Guarantees: bounded owned data still drains under closed source frontiers; pressure cannot be mistaken for successful completion.
 #[test]
 fn drain_multi_file_pressure_preserves_buffered_peer() {
-    let mut fixture = buffered_drain_fixture(1);
-    let clock = fixture.clock();
-    let (mut pipeline, peer) = start_empty_drain_pair(&fixture, None);
-    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
-    append_file(&peer, &utf16_bytes("b\n"));
-    clock.send_modify(|now| *now += Duration::from_secs(1));
-    let short = pipeline.next("b");
-    pipeline.set_pressure(MemoryPressureLevel::Hard);
-    pipeline.wait_for_pause(true);
-    pipeline.shutdown();
-    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
-    fixture.append(&utf16_bytes("after-drain\n"));
-    append_file(&peer, &utf16_bytes("after-drain\n"));
-    short.reply.send(true).unwrap();
-    let rows = collect_drained_rows(pipeline, short.rows);
-    assert_buffered_pair(&fixture, &peer, rows, None);
+    for coordinated in [false, true] {
+        let mut fixture = buffered_drain_fixture(1);
+        fixture.config["discovery"]["coordinated"] = coordinated.into();
+        let clock = fixture.clock();
+        let (mut pipeline, peer) = start_empty_drain_pair(&fixture, None);
+        fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+        append_file(&peer, &utf16_bytes("b\n"));
+        clock.send_modify(|now| *now += Duration::from_secs(1));
+        let short = pipeline.next("b");
+        pipeline.set_pressure(MemoryPressureLevel::Hard);
+        pipeline.wait_for_pause(true);
+        pipeline.shutdown();
+        pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+        fixture.append(&utf16_bytes("after-drain\n"));
+        append_file(&peer, &utf16_bytes("after-drain\n"));
+        short.reply.send(true).unwrap();
+        let rows = collect_drained_rows(pipeline, short.rows);
+        assert_buffered_pair(&fixture, &peer, rows, None);
+    }
 }
 
 /// Scenario: the destination holds its reply through the local drain deadline.

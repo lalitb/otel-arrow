@@ -641,19 +641,22 @@ pub(super) fn run(
         }
         Instant::now()
     };
-    let mut batcher = Batcher::new(&settings, worker_now, || {
+    let batcher = Batcher::new(&settings, worker_now, || {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos()
             .min(u64::MAX.into()) as u64
     });
-    let namespace = authority.map(|(grant, ticket)| {
-        batcher.builder.admission = Some(Box::new(super::coordination::BatchAdmission::new(grant)));
-        ticket
-    });
+    let (mut source, namespace) = authority
+        .map(|(grant, ticket)| (super::coordination::SourceBurst::new(grant), ticket))
+        .unzip();
     let lost = || namespace.as_ref().is_some_and(|t| !t.is_valid());
     let mut delivery = Delivery::new(batcher, &settings)?;
+    #[cfg(test)]
+    if let Some(gate) = probe.as_ref().and_then(|p| p.append_gate.clone()) {
+        delivery.before_append = Some(Box::new(move || super::runtime_tests::at_append(gate)));
+    }
     let sources = RefCell::new(HashMap::<ReaderKey, Source>::new());
     // Path matchers own mutable regex scratch, so each worker needs its own policy.
     let reader_paths = PathPolicy::compile(
@@ -749,7 +752,9 @@ pub(super) fn run(
         if lost() {
             break;
         }
-        if let CheckpointOutcome::Applied(progress) = delivery.checkpoint(&mut owner, now)? {
+        if let CheckpointOutcome::Applied(progress) =
+            delivery.checkpoint_with_authority(&mut owner, now, || !lost())?
+        {
             for delta in progress {
                 let key = *readers
                     .get(&delta.file_id)
@@ -768,13 +773,14 @@ pub(super) fn run(
             }
             scheduler.resume_sink();
         }
+        let source_allowed = source.as_ref().is_none_or(|s| !s.closed);
         set_discovery_blocked(
-            delivery.is_draining()
+            !source_allowed
+                || delivery.is_draining()
                 || delivery.builder().builder.retained().is_some()
                 || delivery.builder_mut(now).is_none(),
         );
-        let batch_closed = delivery.builder().builder.admission_closed();
-        let intake_allowed = permission.memory && !delivery.is_draining() && !batch_closed;
+        let intake_allowed = permission.memory && !delivery.is_draining() && source_allowed;
         if intake_allowed
             && pending.is_none()
             && let Some(offer) = endpoint.try_observation()
@@ -785,6 +791,7 @@ pub(super) fn run(
         if intake_allowed
             && pending.as_ref().is_some_and(|(_, _, at)| *at <= now)
             && let Some(sink) = delivery.builder_mut(now)
+            && source.as_mut().map_or(Ok(true), |s| s.admit_turn())?
         {
             // Normally interleave scans with readers. Repeated compaction can
             // invalidate every scan, so settle delivery and briefly prioritize
@@ -1027,20 +1034,9 @@ pub(super) fn run(
         }
         let mut deadline = None;
         let draining = delivery.is_draining();
-        if (batch_closed || (draining && namespace.is_some()))
+        if (source_allowed || draining || !permission.memory)
             && let Some(sink) = delivery.builder_mut(now)
         {
-            // Never manufacture a new batch from buffered bytes under closed
-            // admission. Carry-over already owns its own reservation.
-            sink.builder.seal()?;
-            if draining && sink.builder.retained().is_none() {
-                if lost() {
-                    break;
-                }
-                let _ = owner.sync_checkpoint()?;
-                return Ok(WorkerExit::Drained);
-            }
-        } else if let Some(sink) = delivery.builder_mut(now) {
             let admission_priority = pending.as_ref().is_some_and(|(_, admission, _)| {
                 stale_admissions >= ADMISSION_STALE_LIMIT
                     || matches!(admission, Some(Admission::Ready(_)))
@@ -1052,8 +1048,19 @@ pub(super) fn run(
                 // within its existing reservations even under hard pressure.
                 memory: permission.memory || draining,
             };
-            let turn = scheduler.turn(now, scheduling, sink, &waker, || cancel.is_cancelled());
-            let admission_closed = sink.builder.admission_closed();
+            let mut admission = Ok(true);
+            let turn = scheduler.turn_with_intake(
+                now,
+                scheduling,
+                sink,
+                &waker,
+                || {
+                    admission = source.as_mut().map_or(Ok(true), |s| s.admit_turn());
+                    matches!(admission, Ok(true))
+                },
+                || cancel.is_cancelled(),
+            );
+            let _ = admission?;
             #[cfg(test)]
             if draining {
                 assert_eq!(turn.bytes, 0, "drain must not perform another source read");
@@ -1084,7 +1091,6 @@ pub(super) fn run(
                 }
             }
             deadline = match turn.reason {
-                _ if admission_closed => Some(now),
                 Reason::Progress
                 | Reason::Eof
                 | Reason::Capacity
@@ -1094,12 +1100,15 @@ pub(super) fn run(
                 | Reason::OpenBackoff => Some(now),
                 Reason::Idle if turn.key.is_some() => Some(now),
                 Reason::Idle | Reason::Paused => scheduler.next_deadline(scheduling, sink),
+                Reason::IntakeClosed => None,
                 Reason::Cancelled => break,
                 other => return Err(format!("stable file reader stopped: {other:?}").into()),
             };
         }
+        let source_allowed = source.as_ref().is_none_or(|s| !s.closed);
         set_discovery_blocked(
-            delivery.is_draining()
+            !source_allowed
+                || delivery.is_draining()
                 || delivery.builder().builder.retained().is_some()
                 || delivery.builder_mut(now).is_none(),
         );
@@ -1108,6 +1117,9 @@ pub(super) fn run(
             break;
         }
         if let Some(attempt) = delivery.next_attempt(now)? {
+            if let Some(burst) = &mut source {
+                burst.end();
+            }
             #[cfg(test)]
             if let Some(probe) = &probe {
                 probe.before_publication(pending.as_ref().is_some_and(|(_, admission, _)| {
@@ -1150,7 +1162,7 @@ pub(super) fn run(
                 checked_at: now,
             });
         }
-        let intake_allowed = intake_allowed && !delivery.is_draining();
+        let intake_allowed = intake_allowed && source_allowed && !delivery.is_draining();
         let admission_deadline = pending
             .as_ref()
             .filter(|_| intake_allowed && delivery.builder_mut(now).is_some())
@@ -1164,6 +1176,11 @@ pub(super) fn run(
             .chain(delivery.next_deadline())
             .chain(admission_deadline)
             .min();
+        if let Some(burst) = &mut source
+            && (!intake_allowed || next.is_none_or(|at| at > now))
+        {
+            burst.end();
+        }
         let next_input = match intake.wait(
             &mut endpoint,
             intake_allowed && pending.is_none(),
