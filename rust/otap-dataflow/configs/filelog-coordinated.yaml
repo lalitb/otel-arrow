@@ -1,6 +1,6 @@
 version: otel_dataflow/v1
 engine:
-  state_dir: '${env:FILELOG_DEMO_ROOT}/state'
+  state_dir: '${env:FILELOG_DEMO_ROOT:-/var/lib/otel-arrow/filelog-demo}/state'
 policies:
   resources:
     core_allocation:
@@ -15,8 +15,8 @@ groups:
             type: receiver:filelog
             config:
               include:
-                - '${env:FILELOG_DEMO_ROOT}/input/*.log'
-                - '${env:FILELOG_DEMO_ROOT}/input/app*.log'
+                - '${env:FILELOG_DEMO_ROOT:-/var/lib/otel-arrow/filelog-demo}/input/*.log'
+                - '${env:FILELOG_DEMO_ROOT:-/var/lib/otel-arrow/filelog-demo}/input/app*.log'
               discovery:
                 coordinated: true
                 reconcile_interval: 100ms
@@ -28,7 +28,7 @@ groups:
           capture:
             type: exporter:file
             config:
-              path: '${env:FILELOG_DEMO_ROOT}/out-{signal}-{core_id}-{generation}.jsonl'
+              path: '${env:FILELOG_DEMO_ROOT:-/var/lib/otel-arrow/filelog-demo}/out-{signal}-{core_id}-{generation}.jsonl'
               open_mode: append
               durability: sync_data
         connections:
