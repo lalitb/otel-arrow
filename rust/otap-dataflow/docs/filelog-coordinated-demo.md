@@ -79,13 +79,28 @@ Two aspects need framework agreement:
   **not** let the provider independently compare the grant's issuer with its
   own incarnation. This does not defend against arbitrary foreign grants.
 
-A namespace-lifetime ticket covers startup/recovery and namespace maintenance
-(including identity registration, quarantine and compaction); the store lock
-and runtime leases remain authoritative. The first record of each batch needs
-a separate ticket, including a carry-over record for the next batch. Retries
-retain the original ticket through Ack and progress application. Closing
-admission does not invalidate already admitted batches. During coordinated
-drain, bytes not yet admitted to a batch stay eligible for replay.
+The scanner holds its connection admission ticket until its native worker
+returns or unwinds. The read/checkpoint worker has two distinct permissions:
+
+- A short reservation admits a burst of at most 16 bounded identity/read
+  turns. A turn performs at most one content read, within the configured
+  source-byte and step limits. A wait for delivery, idle time, or exhaustion
+  of the burst ends it. Closure refuses the next burst; the drain command
+  stops the current one. There is no ticket per record, batch, or syscall.
+- A worker-lifetime reservation covers namespace recovery and maintenance
+  (including registration, quarantine and compaction), and processing,
+  delivery, retry and Ack-gated checkpointing of the bytes already acquired.
+  It does **not** by itself admit new input. The existing lock and leases
+  remain authoritative; shared batches do not need a new reservation when
+  a record spans bursts or a carry-over becomes the next batch.
+
+Graceful drain freezes each reader at its provisional frontier. Complete
+records below it still drain, even when the file is unlinked or its handle was
+evicted. No post-cutoff bytes are read to finish a partial line or multiline
+group, and no partial offset is committed just to meet the deadline. Restart
+cannot recover bytes that no longer exist. An independent catalog withdrawal
+uses the same bounded drain, then retires the grant and leaves only an idle
+participant. Explicit engine shutdown is a separate lifecycle event.
 
 Loss of the authority domain cancels the shared workers and publication. A late
 Ack cannot authorize a fresh checkpoint append under an invalid ticket. Basic

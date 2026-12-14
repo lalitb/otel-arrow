@@ -51,6 +51,17 @@ ownership. Phase 3 is a conceptual target that adds shared identity resolution,
 assignment, fencing, and checkpoint persistence. Phase 3 is not implemented by
 the Phase 1 local discovery boundary, namespace lock, or runtime leases.
 
+On Linux, `discovery.coordinated: true` is an experimental alternative to
+receiver-owned discovery. A Basic WorkCoordinator assigns the singleton source
+and hosts the scanner. Offers and identity replies still use the bounded
+Filelog worker channels; the receiver remains the sole identity resolver,
+reader and checkpoint owner. Admission gates acquisition of **new input**,
+not the conversion of already-owned bytes into delivery batches. This opt-in
+changes neither the checkpoint format nor the Ack and drain guarantees.
+It is a step towards Phase 3, not shared identity, virtual partitions,
+serialized progress, or transferable ownership. See the
+[Linux integration guide](filelog-coordinated-demo.md).
+
 The central responsibility boundary is:
 
 - The receiver decides which source bytes constitute a record.

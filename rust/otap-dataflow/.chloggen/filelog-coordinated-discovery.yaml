@@ -18,4 +18,4 @@ issues: [2844, 4001]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Disabled by default. Losing coordinator authority stops collection; restart with the same state directory to replay uncommitted records. Live reassignment is not supported.
+subtext: Disabled by default. Graceful drain delivers complete buffered records without reading new bytes. Withdrawal retires the source without failing the pipeline. Authority loss stops collection; uncommitted progress can replay if the source survives. Live reassignment is not supported.

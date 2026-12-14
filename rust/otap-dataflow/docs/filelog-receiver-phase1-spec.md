@@ -184,6 +184,7 @@ groups:
               max_recursion_depth: 64
               start_at: end
               discovery:
+                coordinated: false
                 reconcile_interval: 5s
                 reconcile_jitter_percent: 10
               reader:
@@ -247,6 +248,7 @@ groups:
 | `follow_symlinks` | `false` | Whether eligible descendant and final symlinks or reparse points are followed |
 | `max_recursion_depth` | `64` | Integer in `1..=1024` |
 | `start_at` | `end` | `beginning` or `end`; durable state wins |
+| `discovery.coordinated` | `false` | Experimental Linux Basic host for discovery only; still one source receiver and one namespace owner |
 | `discovery.reconcile_interval` | `5s` | Reviewable initial full-reconciliation delay in `100ms..=24h`; not a discovery-latency guarantee |
 | `discovery.reconcile_jitter_percent` | `10` | Integer percentage in `0..=25`, independently sampled for each completed pass |
 | `reader.eof_reprobe_interval` | `250ms` | Reviewable initial tail reprobe interval in `10ms..=1h`; does not trigger traversal |
@@ -3965,10 +3967,13 @@ On `DrainIngress` while downstream remains live:
 1. Stop discovery and new admissions.
 2. Capture each reader's current provisional source frontier and stop ordinary tail
    scheduling and advancement beyond it.
-3. Cancel ordinary pending descriptor acquisition; any reopen needed to
-   validate already-owned state remains bounded by the drain deadline.
-4. Process retained, already-read input only up to those captured frontiers;
-   validate reopened handles as needed without admitting later source bytes.
+3. Cancel ordinary pending descriptor acquisition. A descriptor is not
+   needed merely to frame bytes already acquired from a validated file epoch.
+4. Process retained input only up to those captured frontiers, including
+   validated bytes held by a reader that is no longer ready for source I/O.
+   Do not reread them by path: the name may have changed or disappeared.
+   Repartitioning this input into batches is completion, not admission of
+   new source work.
 5. Apply a partial-record flush only when the existing EOF-gated idle-flush condition
    is already satisfied.
 6. Seal and flush a nonempty open batch when window capacity permits.
@@ -4005,7 +4010,11 @@ On `DrainIngress` while downstream remains live:
 16. Report the drain outcome only after joins and cleanup. Report success only
     if delivery-drain requirements completed; otherwise retain the timeout/failure
     outcome even when worker termination succeeds.
-17. Exit.
+17. On engine drain, report receiver drain completion and exit. On an
+    independent Basic catalog withdrawal, perform the same input and delivery
+    drain, then release the grant after ticket settlement and physical joins.
+    Keep the participant idle until engine shutdown; retirement is not an
+    engine drain acknowledgement and does not authorize reassignment.
 
 The effective delivery-drain deadline is the earlier of the engine drain
 deadline and `drain_timeout`; it does not consume the separate worker budget. Drain does not read bytes appended after its captured frontiers and
