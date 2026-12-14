@@ -160,6 +160,10 @@ pub(crate) struct Discovery<O> {
 }
 
 impl<O> Discovery<O> {
+    pub(super) fn cancellation(&self) -> Cancellation {
+        self.cancellation.clone()
+    }
+
     /// Cancellation must wake discovery even if the namespace owner still holds the setup sender.
     pub(super) async fn receive_setup<T>(&self, setup: oneshot::Receiver<T>) -> Option<T> {
         tokio::select! {
@@ -508,6 +512,19 @@ struct Completed {
     result: Result<(), String>,
 }
 
+impl Completed {
+    fn outcome(&self, deadline: Instant, timed_out: bool) -> WorkerOutcome {
+        let deadline_missed = timed_out || self.at > deadline;
+        match &self.result {
+            Ok(()) => WorkerOutcome::Joined { deadline_missed },
+            Err(message) => WorkerOutcome::Panicked {
+                message: message.clone(),
+                deadline_missed,
+            },
+        }
+    }
+}
+
 struct JoinCompletion {
     completed: Mutex<Option<Completed>>,
     ready: Notify,
@@ -528,6 +545,7 @@ impl Worker {
     fn start(
         name: &str,
         cancellation: &Cancellation,
+        joined: Option<oneshot::Sender<WorkerOutcome>>,
         work: impl FnOnce(Cancellation) + Send + 'static,
     ) -> io::Result<Self> {
         let completion = Arc::new(JoinCompletion {
@@ -552,6 +570,11 @@ impl Worker {
                             .unwrap_or_else(|| "non-string panic payload".to_owned())
                     });
                     observed_completion.publish(result, || observer_cancellation.now());
+                    if let Some(tx) = joined {
+                        let guard = observed_completion.completed.lock();
+                        let joined = guard.as_ref().expect("native join published");
+                        let _ = tx.send(joined.outcome(observer_cancellation.cancel(), false));
+                    }
                 }
             })?;
         let worker_cancellation = cancellation.clone();
@@ -587,14 +610,7 @@ impl Worker {
                 // an on-time publication between them could be reported as a timeout.
                 let published = self.completion.completed.lock();
                 if let Some(completed) = published.as_ref() {
-                    let deadline_missed = self.reported_timeout || completed.at > deadline;
-                    return match &completed.result {
-                        Ok(()) => WorkerOutcome::Joined { deadline_missed },
-                        Err(message) => WorkerOutcome::Panicked {
-                            message: message.clone(),
-                            deadline_missed,
-                        },
-                    };
+                    return completed.outcome(deadline, self.reported_timeout);
                 }
                 let remaining = deadline.saturating_duration_since(now());
                 if remaining.is_zero() {
@@ -627,11 +643,15 @@ pub(crate) struct Workers {
 
 impl Workers {
     pub(crate) fn new(shutdown_timeout: Duration) -> io::Result<Self> {
-        Ok(Self {
-            cancellation: Cancellation::new(shutdown_timeout)?,
+        Ok(Self::sharing(Cancellation::new(shutdown_timeout)?))
+    }
+
+    pub(super) fn sharing(cancellation: Cancellation) -> Self {
+        Self {
+            cancellation,
             discovery: None,
             read_checkpoint: None,
-        })
+        }
     }
 
     pub(crate) fn cancellation(&self) -> Cancellation {
@@ -646,8 +666,47 @@ impl Workers {
             &mut self.discovery,
             "filelog-discovery",
             &self.cancellation,
+            None,
             work,
         )
+    }
+
+    pub(super) fn start_observed_discovery(
+        &mut self,
+        joined: oneshot::Sender<WorkerOutcome>,
+        work: impl FnOnce(Cancellation) + Send + 'static,
+    ) -> io::Result<()> {
+        Self::start(
+            &mut self.discovery,
+            "filelog-discovery",
+            &self.cancellation,
+            Some(joined),
+            work,
+        )
+    }
+
+    /// A timed-out provider cannot relinquish its host reservation while the
+    /// native thread still runs. The controller bounds its own wait for us.
+    pub(super) async fn await_discovery_exit(&self) {
+        if let Some(worker) = &self.discovery {
+            loop {
+                let ready = worker.completion.ready.notified();
+                if worker.completion.completed.lock().is_some() {
+                    return;
+                }
+
+                ready.await;
+            }
+        }
+    }
+
+    /// Only for a dedicated provider thread: even unwinding its host must
+    /// not release the controller reservation ahead of the native worker.
+    pub(super) fn finish_discovery_host(&mut self) {
+        let _ = self.cancellation.cancel();
+        if let Some(worker) = self.discovery.take() {
+            let _ = worker._observer.join();
+        }
     }
 
     pub(crate) fn start_read_checkpoint(
@@ -658,6 +717,7 @@ impl Workers {
             &mut self.read_checkpoint,
             "filelog-read-checkpoint",
             &self.cancellation,
+            None,
             work,
         )
     }
@@ -666,6 +726,7 @@ impl Workers {
         slot: &mut Option<Worker>,
         name: &str,
         cancellation: &Cancellation,
+        joined: Option<oneshot::Sender<WorkerOutcome>>,
         work: impl FnOnce(Cancellation) + Send + 'static,
     ) -> io::Result<()> {
         if slot.is_some() {
@@ -680,7 +741,7 @@ impl Workers {
                 "filelog worker owner already cancelled",
             ));
         }
-        match Worker::start(name, cancellation, work) {
+        match Worker::start(name, cancellation, joined, work) {
             Ok(worker) => {
                 *slot = Some(worker);
                 Ok(())
