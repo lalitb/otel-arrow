@@ -72,6 +72,15 @@ impl WorkerInputs {
         root: &StateRoot,
         cancel: &Cancellation,
     ) -> Result<Self, StartupError> {
+        Self::open_observing(config, root, cancel, || {})
+    }
+
+    pub(super) fn open_observing(
+        config: CompiledConfig,
+        root: &StateRoot,
+        cancel: &Cancellation,
+        mut locked: impl FnMut(),
+    ) -> Result<Self, StartupError> {
         Self::open_with(
             config,
             root,
@@ -79,7 +88,13 @@ impl WorkerInputs {
             Instant::now,
             |delay| cancel.wait(delay),
             VerificationProbe::check,
-            LockedNamespace::acquire,
+            |root, id, config| {
+                let result = LockedNamespace::acquire(root, id, config);
+                if matches!(result, Err(StoreError::Locked)) {
+                    locked();
+                }
+                result
+            },
         )
     }
 

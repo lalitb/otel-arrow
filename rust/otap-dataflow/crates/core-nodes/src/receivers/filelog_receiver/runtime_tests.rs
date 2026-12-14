@@ -26,6 +26,9 @@ use otel_arrow_dfe_engine::{
     terminal_state::TerminalState,
     testing::install_test_context_bindings,
     wiring_contract::WiringContract,
+    work_coordinator::{
+        CoordinatorBinding, CoordinatorBindings, CoordinatorKey, ParticipantSession,
+    },
 };
 use otel_arrow_dfe_filelog_checkpoint::store::{CheckpointStore, StateRoot};
 use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, pdata::OtapPdata};
@@ -100,6 +103,9 @@ pub(super) struct SyncClock {
 
 #[derive(Clone)]
 pub(super) struct Probe {
+    panic_discovery: Arc<AtomicBool>,
+    pub(super) provider_control: flume::Receiver<super::coordination::TestControl>,
+    fail_on_lock: Option<flume::Sender<super::coordination::TestControl>>,
     registration_fault: Option<RegistrationFault>,
     pub(super) sync_clock: Option<SyncClock>,
     eof: flume::Sender<()>,
@@ -121,6 +127,11 @@ pub(super) struct Probe {
     drain: tokio::sync::watch::Sender<DrainEvent>,
 }
 impl Probe {
+    pub(super) fn namespace_locked(&self) {
+        if let Some(tx) = &self.fail_on_lock {
+            let _ = tx.try_send(super::coordination::TestControl::Fail);
+        }
+    }
     pub(super) fn configure_store(&self, store: &mut CheckpointStore) {
         match self.registration_fault {
             Some(RegistrationFault::Partial(_)) => store.inject_write_failure_after(12),
@@ -199,6 +210,10 @@ impl Probe {
         let _ = self.probe_waiting.try_send(());
     }
     pub(super) fn discovery_pass(&self) {
+        assert!(
+            !self.panic_discovery.load(Ordering::Acquire),
+            "injected discovery panic"
+        );
         let _ = self.discovery.try_send(DiscoveryEvent::Pass);
     }
     pub(super) fn discovery_paused(&self) {
@@ -340,6 +355,8 @@ impl Exporter<OtapPdata> for Controlled {
 }
 
 struct Fixture {
+    panic_discovery: Arc<AtomicBool>,
+    fail_on_lock: bool,
     initial_pressure: MemoryPressureLevel,
     registration_fault: Option<RegistrationFault>,
     publication_gate: Option<AdmissionGate>,
@@ -371,6 +388,8 @@ impl Fixture {
             "checkpoint": {"id": "test-file"},
         });
         Self {
+            fail_on_lock: false,
+            panic_discovery: Arc::default(),
             initial_pressure: MemoryPressureLevel::Normal,
             registration_fault: None,
             publication_gate: None,
@@ -512,6 +531,8 @@ impl Fixture {
 }
 
 struct Pipeline {
+    coordinator: Option<CoordinatorBinding>,
+    provider_control: flume::Sender<super::coordination::TestControl>,
     pressure: tokio::sync::watch::Sender<MemoryPressureChanged>,
     paused: tokio::sync::watch::Receiver<bool>,
     stop: otel_arrow_dfe_engine::control::RuntimeCtrlMsgSender<OtapPdata>,
@@ -540,6 +561,14 @@ impl Pipeline {
         admission: Option<AdmissionGate>,
         topics: Option<otel_arrow_dfe_engine::topic::TopicSet<OtapPdata>>,
     ) -> Self {
+        Self::try_start(fixture, admission, topics).expect("receiver Ready")
+    }
+
+    fn try_start(
+        fixture: &Fixture,
+        admission: Option<AdmissionGate>,
+        topics: Option<otel_arrow_dfe_engine::topic::TopicSet<OtapPdata>>,
+    ) -> Result<Self, String> {
         let config = fixture.config.clone();
         let initial_pressure = fixture.initial_pressure;
         let (pressure, pressure_rx) = tokio::sync::watch::channel(MemoryPressureChanged::initial());
@@ -555,7 +584,11 @@ impl Pipeline {
         let (downstream, received) = flume::bounded(2);
         let (applied, offset_rx) = flume::bounded(64);
         let (publication_drain, publication_drain_rx) = flume::bounded(1);
+        let (provider_control, provider_commands) = flume::bounded(1);
         let probe = Probe {
+            panic_discovery: fixture.panic_discovery.clone(),
+            provider_control: provider_commands,
+            fail_on_lock: fixture.fail_on_lock.then(|| provider_control.clone()),
             registration_fault: fixture.registration_fault.clone(),
             sync_clock: fixture.sync_clock.clone(),
             eof,
@@ -612,6 +645,49 @@ impl Pipeline {
                 exporters,
                 &[],
             );
+            let mut hosts = Vec::new();
+            let mut bindings = CoordinatorBindings::default();
+            let mut coordinator = None;
+            for (node, declaration) in factory
+                .work_coordinator_declarations(&pipeline)
+                .expect("receiver declarations")
+            {
+                let role = declaration.role.clone();
+                let key = CoordinatorKey {
+                    group_id: "group".into(),
+                    pipeline_id: "main".into(),
+                    node_id: node.clone(),
+                    role: role.clone(),
+                };
+                let (binding, task) = declaration
+                    .prepare(
+                        key,
+                        vec![ParticipantSession {
+                            core_id: 0,
+                            generation: 0,
+                            nonce: 1,
+                        }],
+                        Arc::new(|_| {}),
+                    )
+                    .expect("prepare Filelog host");
+                let (ready, run) = task.into_parts();
+                hosts.push(std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("host runtime")
+                        .block_on(run())
+                }));
+                ready
+                    .recv_timeout(LIMIT)
+                    .expect("provider readiness receipt")
+                    .expect("provider ready");
+                bindings
+                    .insert(node, role, binding.clone())
+                    .expect("bind Filelog host");
+                coordinator = Some(binding);
+            }
+            ctx.set_work_coordinators(Arc::new(bindings));
             install_test_context_bindings(&mut ctx, &factory, pipeline.clone())
                 .expect("test bindings");
             let entity = ctx.register_pipeline_entity();
@@ -629,7 +705,7 @@ impl Pipeline {
                 .expect("build runtime")
                 .with_startup_callback(move || {
                     ready
-                        .try_send(tokio::runtime::Handle::current())
+                        .try_send((tokio::runtime::Handle::current(), coordinator))
                         .expect("pipeline startup")
                 });
             let _guard = set_pipeline_entity_key(ctx.metrics_registry(), entity);
@@ -656,12 +732,32 @@ impl Pipeline {
                 tx,
                 rx,
             );
-            done.send(result.map(drop).map_err(|e| e.to_string()))
-                .expect("send pipeline result");
+            let mut result = result.map(drop).map_err(|e| e.to_string());
+            for host in hosts {
+                if let Err(e) = host.join().expect("native coordinator join") {
+                    result = Err(e.to_string());
+                }
+            }
+            done.send(result).expect("send pipeline result");
         });
-        let runtime = started.recv_timeout(LIMIT).expect("receiver Ready");
+        let (runtime, coordinator) = match started.recv_timeout(LIMIT) {
+            Ok(started) => started,
+            Err(error) => {
+                let _ = stop.try_send(RuntimeControlMsg::Shutdown {
+                    deadline: Instant::now() + LIMIT,
+                    reason: "startup did not complete".into(),
+                });
+                let result = finished
+                    .recv_timeout(LIMIT)
+                    .expect("failed candidate stopped");
+                thread.join().expect("failed pipeline joined");
+                return Err(result.err().unwrap_or_else(|| error.to_string()));
+            }
+        };
         let commands = endpoints.recv_timeout(LIMIT).expect("read worker");
-        Self {
+        Ok(Self {
+            coordinator,
+            provider_control,
             pressure,
             paused,
             stop,
@@ -679,7 +775,7 @@ impl Pipeline {
             received,
             applied: offset_rx,
             publication_drain: publication_drain_rx,
-        }
+        })
     }
     fn wait_for_drain_event(&self, predicate: impl FnMut(&DrainEvent) -> bool) -> DrainEvent {
         let mut events = self.drain.clone();
@@ -727,6 +823,9 @@ impl Pipeline {
         let _ = self.wait_for_drain_event(|event| *event >= expected);
     }
     fn shutdown(&self) {
+        if let Some(binding) = &self.coordinator {
+            binding.begin_shutdown();
+        }
         self.stop
             .try_send(RuntimeControlMsg::Shutdown {
                 deadline: Instant::now() + LIMIT,
@@ -1634,9 +1733,21 @@ fn admission_containment(case: AdmissionBlockCase) {
 /// Guarantees: discovery parks before further filesystem work, memory-pressure recovery cannot unpause it, and Ack resumes discovery.
 #[test]
 fn multi_file_delivery_backpressure_parks_discovery() {
+    delivery_backpressure_parks_discovery(false);
+}
+
+/// Scenario: the destination holds a batch as another matching file appears under coordinated discovery.
+/// Guarantees: delivery pauses the host's discovery worker and matching Ack resumes discovery without losing the new file.
+#[test]
+fn coordinated_delivery_backpressure_parks_discovery() {
+    delivery_backpressure_parks_discovery(true);
+}
+
+fn delivery_backpressure_parks_discovery(coordinated: bool) {
     let mut fixture = Fixture::new(b"");
+    fixture.config["discovery"]["coordinated"] = coordinated.into();
     fixture.multifile();
-    std::fs::write(fixture.temp.path().join("peer.log"), b"").unwrap();
+    std::fs::write(fixture.temp.path().join("peer.log"), b"").expect("create peer");
     let clock = fixture.clock();
     let mut pipeline = Pipeline::start(&fixture, None);
     pipeline.wait_for_file_eofs(2);
@@ -1650,7 +1761,7 @@ fn multi_file_delivery_backpressure_parks_discovery() {
         .expect("discovery backpressure boundary")
         != DiscoveryEvent::DeliveryPaused
     {}
-    std::fs::write(fixture.temp.path().join("late.log"), b"late\n").unwrap();
+    std::fs::write(fixture.temp.path().join("late.log"), b"late\n").expect("create late source");
     pipeline.set_pressure(MemoryPressureLevel::Hard);
     pipeline.wait_for_pause(true);
     pipeline.set_pressure(MemoryPressureLevel::Normal);
@@ -1663,10 +1774,20 @@ fn multi_file_delivery_backpressure_parks_discovery() {
     assert_eq!(offsets.len(), 2);
     assert!(offsets.values().all(|offset| *offset == 0));
     assert_eq!(frames, 1);
-    held.reply.send(true).unwrap();
-    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 5);
-    pipeline.next("late").reply.send(true).unwrap();
-    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 5);
+    held.reply.send(true).expect("Ack held batch");
+    assert_eq!(
+        pipeline.applied.recv_timeout(LIMIT).expect("held offset"),
+        5
+    );
+    pipeline
+        .next("late")
+        .reply
+        .send(true)
+        .expect("Ack late file");
+    assert_eq!(
+        pipeline.applied.recv_timeout(LIMIT).expect("late offset"),
+        5
+    );
     pipeline.shutdown();
     pipeline.join();
     assert_eq!(fixture.saved_offsets().len(), 3);
@@ -1939,6 +2060,193 @@ fn single_file_engine_return_path() {
     pipeline.shutdown();
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 6);
+}
+
+/// Scenario: authority is lost with an Ack held after a partial first line is completed.
+/// Guarantees: a late real exporter Ack cannot advance durable progress; a fresh host replays and commits the line.
+#[test]
+fn coordinated_loss_replays_partial_line_after_late_ack() {
+    let mut fixture = Fixture::new(b"hel");
+    fixture.config["discovery"]["coordinated"] = true.into();
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("partial line observed");
+    fixture.append(b"lo\n");
+    let held = pipeline.next("hello");
+    let binding = pipeline.coordinator.as_ref().unwrap();
+    assert_eq!(binding.status().active_assignments, 1);
+    assert_eq!(pipeline.snapshot(), (0, 1));
+    let mut lost = binding.authority_loss();
+    pipeline
+        .provider_control
+        .try_send(super::coordination::TestControl::Fail)
+        .unwrap();
+    futures::executor::block_on(async {
+        tokio::select! {
+            result = lost.changed() => result.expect("out-of-band authority loss"),
+            _ = futures_timer::Delay::new(LIMIT) => panic!("provider failed to invalidate authority"),
+        }
+    });
+    held.reply.send(true).expect("late exporter Ack");
+    pipeline.shutdown();
+    assert!(
+        pipeline
+            .join_result()
+            .unwrap_err()
+            .contains("injected discovery failure")
+    );
+    assert_eq!(fixture.saved_offset(), 0);
+
+    let restarted = Pipeline::start(&fixture, None);
+    let replay = restarted.next("hello");
+    replay.reply.send(false).unwrap();
+    let retry = restarted.next("hello");
+    assert_eq!(retry.route, [replay.route[0], replay.route[1] + 1]);
+    assert_eq!(restarted.snapshot(), (0, 1));
+    retry.reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 6);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 6);
+}
+
+/// Scenario: a catalog withdrawal closes admission while the first record is in an open batch.
+/// Guarantees: revocation seals that batch, waits for its real Ack and both native joins, and does not read later bytes.
+#[test]
+fn coordinated_withdrawal_settles_open_batch() {
+    let mut fixture = Fixture::new(b"first\n");
+    fixture.config["discovery"]["coordinated"] = true.into();
+    fixture.config["batch"]["max_records"] = 8.into();
+    let _clock = fixture.clock();
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("reader reached EOF");
+    assert_eq!(pipeline.snapshot(), (0, 1));
+    pipeline
+        .provider_control
+        .try_send(super::coordination::TestControl::Withdraw)
+        .unwrap();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    let held = pipeline.next("first");
+    let binding = pipeline.coordinator.as_ref().unwrap();
+    assert_eq!(binding.status().revoking_assignments, 1);
+    fixture.append(b"later\n");
+    pipeline.shutdown();
+    held.reply.send(true).unwrap();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 6);
+}
+
+/// Scenario: a size-limited batch holds one record and an already-admitted carry-over when admission closes.
+/// Guarantees: each batch can settle its own Ack after closure, but buffered bytes for a third batch replay on restart.
+#[test]
+fn coordinated_drain_preserves_admitted_carry_only() {
+    let tail = "x".repeat(60);
+    let mut fixture = Fixture::new(format!("0123456789\n{tail}\nthird\n").as_bytes());
+    fixture.config["discovery"]["coordinated"] = true.into();
+    fixture.config["framing"] = serde_json::json!({
+        "max_line_bytes": 64, "max_record_bytes": 64, "max_log_size_behavior": "truncate"
+    });
+    fixture.config["batch"] = serde_json::json!({"max_records": 10, "max_bytes": 300});
+    let _clock = fixture.clock();
+    let pipeline = Pipeline::start(&fixture, None);
+    let first = pipeline.next("0123456789");
+    assert_eq!(pipeline.snapshot(), (0, 2), "carry accepted before closure");
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    first.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 11);
+    pipeline.next(&tail).reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 72);
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 72);
+    fixture.config["batch"]["max_records"] = 1.into();
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("third").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 78);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 78);
+}
+
+/// Scenario: a second owner holds the namespace when the activated receiver starts and the provider fails.
+/// Guarantees: real lock contention precedes the failure, readiness is not signaled, and a fresh deployment can acquire the namespace.
+#[test]
+fn coordinated_loss_while_waiting_for_namespace() {
+    let mut fixture = Fixture::new(b"first\n");
+    fixture.config["discovery"]["coordinated"] = true.into();
+    fixture.config["checkpoint"]["ownership_timeout"] = "1h".into();
+    fixture.fail_on_lock = true;
+    let owner = fixture.open_store();
+    let failed = Pipeline::try_start(&fixture, None, None)
+        .err()
+        .expect("startup must fail");
+    assert!(failed.contains("injected discovery failure"), "{failed}");
+    drop(owner);
+    fixture.fail_on_lock = false;
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("first").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 6);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 6);
+}
+
+/// Scenario: the native scanner panics after the coordinated receiver reaches readiness.
+/// Guarantees: the read peer stops and cleanup reports the native discovery panic rather than a clean join.
+#[test]
+fn coordinated_discovery_panic_stops_reader() {
+    let mut fixture = Fixture::new(b"");
+    fixture.config["discovery"]["coordinated"] = true.into();
+    let pipeline = Pipeline::start(&fixture, None);
+    fixture.panic_discovery.store(true, Ordering::Release);
+    let error = pipeline.join_result().expect_err("native panic");
+    assert!(error.contains("injected discovery panic"), "{error}");
+    drop(fixture.open_store());
+}
+
+/// Scenario: the namespace worker panics while discovery is still running in a separate owner.
+/// Guarantees: shared cancellation stops discovery, and the receiver reports the reader's physical join failure.
+#[test]
+fn coordinated_reader_panic_stops_discovery() {
+    let mut fixture = Fixture::new(b"");
+    fixture.config["discovery"]["coordinated"] = true.into();
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.send_worker_command(super::runtime_worker::Command::Panic);
+    let error = pipeline.join_result().expect_err("native panic");
+    assert!(error.contains("injected reader panic"), "{error}");
+    drop(fixture.open_store());
+}
+
+/// Scenario: discovery awaits identity feedback while the reader is paused before admission.
+/// Guarantees: the provider can physically join discovery without an identity reply and no source is registered after loss.
+#[test]
+fn coordinated_loss_while_waiting_for_identity() {
+    let mut fixture = Fixture::new(b"not admitted\n");
+    fixture.config["discovery"]["coordinated"] = true.into();
+    let (gate, observed) = flume::bounded(1);
+    let pipeline = Pipeline::start(&fixture, Some(gate));
+    let release = observed
+        .recv_timeout(LIMIT)
+        .expect("reader holds the offer");
+    let mut loss = pipeline.coordinator.as_ref().unwrap().authority_loss();
+    pipeline
+        .provider_control
+        .try_send(super::coordination::TestControl::Fail)
+        .unwrap();
+    futures::executor::block_on(async {
+        tokio::select! {
+            result = loss.changed() => result.expect("host returned after discovery join"),
+            _ = futures_timer::Delay::new(LIMIT) => panic!("discovery required identity feedback to join"),
+        }
+    });
+    release.send(()).unwrap();
+    assert!(pipeline.join_result().is_err());
+    assert!(fixture.saved_offsets().is_empty());
 }
 
 /// Scenario: Each acknowledged line needs a fresh WAL generation under a one-transaction cap.
@@ -2936,11 +3244,26 @@ fn registration_sync_failure_remains_terminal() {
 /// Guarantees: the reactor arms and expires the drain deadline while Sent remains blocked, leaving the batch replayable.
 #[test]
 fn full_worker_queue_cannot_hide_drain_deadline() {
+    blocked_publication_deadline(false);
+}
+
+/// Scenario: the command slot is full when coordinated delivery must settle an outstanding publication.
+/// Guarantees: the local drain deadline still cancels both owners and reopening finds only the earlier acknowledged offset.
+#[test]
+fn coordinated_full_queue_cannot_hide_drain_deadline() {
+    blocked_publication_deadline(true);
+}
+
+fn blocked_publication_deadline(coordinated: bool) {
     let mut fixture = Fixture::new(b"seed\n");
+    fixture.config["discovery"]["coordinated"] = coordinated.into();
     fixture.config["drain_timeout"] = "100ms".into();
     let pipeline = Pipeline::start(&fixture, None);
-    pipeline.next("seed").reply.send(true).unwrap();
-    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 5);
+    pipeline.next("seed").reply.send(true).expect("Ack seed");
+    assert_eq!(
+        pipeline.applied.recv_timeout(LIMIT).expect("seed offset"),
+        5
+    );
     let slot = pipeline
         .commands
         .clone()

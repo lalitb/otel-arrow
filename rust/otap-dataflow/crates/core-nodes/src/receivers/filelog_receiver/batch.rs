@@ -374,6 +374,8 @@ pub struct PendingCapture {
 
 /// One open OR retained batch and at most one exact, already-framed carry-over.
 pub struct BatchBuilder {
+    #[cfg(all(target_os = "linux", feature = "experimental-filelog"))]
+    pub(super) admission: Option<Box<super::coordination::BatchAdmission>>,
     max_records: usize,
     max_bytes: u64,
     max_record_bytes: u64,
@@ -397,6 +399,8 @@ impl BatchBuilder {
     #[must_use]
     pub fn new(inputs: &ValidatedInputs) -> Self {
         Self {
+            #[cfg(all(target_os = "linux", feature = "experimental-filelog"))]
+            admission: None,
             max_records: inputs.settings().batch.max_records as usize,
             max_bytes: inputs.settings().batch.max_bytes,
             max_record_bytes: inputs.resources().record_bytes,
@@ -427,6 +431,15 @@ impl BatchBuilder {
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
         self.deadline
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn admission_closed(&self) -> bool {
+        #[cfg(feature = "experimental-filelog")]
+        if let Some(admission) = &self.admission {
+            return admission.closed;
+        }
+        false
     }
 
     /// Terminal invariant failure, distinct from an ordinary delivery wait.
@@ -549,6 +562,19 @@ impl BatchBuilder {
                 || (!self.indices.contains_key(&record.file_id)
                     && self.progress.len() == MAX_DISTINCT_FILES)
                 || self.deadline.is_some_and(|at| at <= now));
+        #[cfg(all(target_os = "linux", feature = "experimental-filelog"))]
+        if (self.count == 0 || full)
+            && let Some(admission) = &mut self.admission
+            && !admission.begin(full)
+        {
+            // The scheduler retains this unadmitted frame until teardown.
+            // Earlier admitted records still seal, publish and settle.
+            let _ = self.seal();
+            return Err(RejectedRecord {
+                error: BatchError::Stopped,
+                record,
+            });
+        }
         if full {
             self.carry = Some(record);
             return self.seal().map(|()| Flow::Stop).map_err(|error| {
@@ -615,6 +641,10 @@ impl BatchBuilder {
         self.provenance = std::mem::take(&mut batch.provenance);
         self.indices.clear();
         drop(batch);
+        #[cfg(all(target_os = "linux", feature = "experimental-filelog"))]
+        if let Some(admission) = &mut self.admission {
+            admission.applied();
+        }
         if let Some(record) = self.carry.take() {
             let size = record.logical_size()?;
             self.append(&record, size, now);

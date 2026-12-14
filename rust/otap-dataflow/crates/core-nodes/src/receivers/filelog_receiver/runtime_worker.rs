@@ -62,6 +62,8 @@ pub(super) enum WorkerExit {
 pub(super) enum Command {
     Drain,
     #[cfg(test)]
+    Panic,
+    #[cfg(test)]
     Inspect(flume::Sender<(u64, usize)>),
     #[cfg(test)]
     InspectFiles(flume::Sender<(Vec<(PathBuf, u64)>, usize)>),
@@ -583,9 +585,13 @@ pub(super) fn run(
     startup: WorkerInputs,
     mut endpoint: ReadCheckpoint<Offer, Attempt, Command>,
     scanner_tx: oneshot::Sender<ScannerSetup>,
-    ready: oneshot::Sender<()>,
+    ready: Option<oneshot::Sender<()>>,
     mut intake: Intake,
     cancel: Cancellation,
+    authority: Option<(
+        otel_arrow_dfe_engine::work_coordinator::AssignmentGrant,
+        otel_arrow_dfe_engine::work_coordinator::AdmissionTicket,
+    )>,
     #[cfg(test)] probe: Option<super::runtime_tests::Probe>,
 ) -> Result<WorkerExit, Failure> {
     let WorkerInputs {
@@ -613,13 +619,18 @@ pub(super) fn run(
         }
         Instant::now()
     };
-    let batcher = Batcher::new(&settings, worker_now, || {
+    let mut batcher = Batcher::new(&settings, worker_now, || {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos()
             .min(u64::MAX.into()) as u64
     });
+    let namespace = authority.map(|(grant, ticket)| {
+        batcher.builder.admission = Some(Box::new(super::coordination::BatchAdmission::new(grant)));
+        ticket
+    });
+    let lost = || namespace.as_ref().is_some_and(|t| !t.is_valid());
     let mut delivery = Delivery::new(batcher, &settings)?;
     let sources = RefCell::new(HashMap::<ReaderKey, Source>::new());
     // Path matchers own mutable regex scratch, so each worker needs its own policy.
@@ -664,7 +675,9 @@ pub(super) fn run(
         }
         return Err("discovery worker stopped".into());
     }
-    ready.send(()).map_err(|_| "receiver stopped")?;
+    if let Some(ready) = ready {
+        ready.send(()).map_err(|_| "receiver stopped")?;
+    }
     #[cfg(test)]
     {
         endpoint.test_clock = probe
@@ -686,7 +699,7 @@ pub(super) fn run(
             let _ = discovery_pause.send_replace(blocked);
         }
     };
-    while !cancel.is_cancelled() {
+    while !cancel.is_cancelled() && !lost() {
         if probe_wake.0.notified().now_or_never().is_some() {
             scheduler.probe_available();
         }
@@ -711,6 +724,9 @@ pub(super) fn run(
                 .expect("report live sync");
         }
         let _ = sync;
+        if lost() {
+            break;
+        }
         if let CheckpointOutcome::Applied(progress) = delivery.checkpoint(&mut owner, now)? {
             for delta in progress {
                 let key = *readers
@@ -735,7 +751,8 @@ pub(super) fn run(
                 || delivery.builder().builder.retained().is_some()
                 || delivery.builder_mut(now).is_none(),
         );
-        let intake_allowed = permission.memory && !delivery.is_draining();
+        let batch_closed = delivery.builder().builder.admission_closed();
+        let intake_allowed = permission.memory && !delivery.is_draining() && !batch_closed;
         if intake_allowed
             && pending.is_none()
             && let Some(offer) = endpoint.try_observation()
@@ -860,6 +877,11 @@ pub(super) fn run(
                                 replace_id: None,
                             }],
                             |_| {
+                                if lost() {
+                                    return Err(Failure::from(
+                                        "filelog coordinator authority lost",
+                                    ));
+                                }
                                 #[cfg(test)]
                                 if let Some(probe) = &probe {
                                     probe.before_registration(&mut owner, &offer.source.path);
@@ -983,7 +1005,20 @@ pub(super) fn run(
         }
         let mut deadline = None;
         let draining = delivery.is_draining();
-        if let Some(sink) = delivery.builder_mut(now) {
+        if (batch_closed || (draining && namespace.is_some()))
+            && let Some(sink) = delivery.builder_mut(now)
+        {
+            // Never manufacture a new batch from buffered bytes under closed
+            // admission. Carry-over already owns its own reservation.
+            sink.builder.seal()?;
+            if draining && sink.builder.retained().is_none() {
+                if lost() {
+                    break;
+                }
+                let _ = owner.sync_checkpoint()?;
+                return Ok(WorkerExit::Drained);
+            }
+        } else if let Some(sink) = delivery.builder_mut(now) {
             let admission_priority = pending.as_ref().is_some_and(|(_, admission, _)| {
                 stale_admissions >= ADMISSION_STALE_LIMIT
                     || matches!(admission, Some(Admission::Ready(_)))
@@ -996,6 +1031,7 @@ pub(super) fn run(
                 memory: permission.memory || draining,
             };
             let turn = scheduler.turn(now, scheduling, sink, &waker, || cancel.is_cancelled());
+            let admission_closed = sink.builder.admission_closed();
             #[cfg(test)]
             if draining {
                 assert_eq!(turn.bytes, 0, "drain must not perform another source read");
@@ -1026,6 +1062,7 @@ pub(super) fn run(
                 }
             }
             deadline = match turn.reason {
+                _ if admission_closed => Some(now),
                 Reason::Progress
                 | Reason::Eof
                 | Reason::Capacity
@@ -1045,6 +1082,9 @@ pub(super) fn run(
                 || delivery.builder_mut(now).is_none(),
         );
         // A drain never waits out a retry backoff to start another attempt.
+        if lost() {
+            break;
+        }
         if let Some(attempt) = delivery.next_attempt(now)? {
             #[cfg(test)]
             if let Some(probe) = &probe {
@@ -1123,6 +1163,8 @@ pub(super) fn run(
                 let _ = delivery.complete(&data, ack, worker_now())?;
             }
             #[cfg(test)]
+            Ok(Input::Command(Command::Panic)) => panic!("injected reader panic"),
+            #[cfg(test)]
             Ok(Input::Command(Command::Evict)) => {
                 let key = *readers.values().next().ok_or("missing test reader")?;
                 scheduler
@@ -1185,7 +1227,9 @@ pub(super) fn run(
             Err(e) => return Err(e.into()),
         }
     }
-    let _ = owner.sync_checkpoint()?;
+    if !lost() {
+        let _ = owner.sync_checkpoint()?;
+    }
     Ok(WorkerExit::Stopped)
 }
 

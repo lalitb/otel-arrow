@@ -48,6 +48,8 @@ pub(crate) mod delivery;
 mod startup;
 
 #[cfg(all(target_os = "linux", feature = "experimental-filelog"))]
+mod coordination;
+#[cfg(all(target_os = "linux", feature = "experimental-filelog"))]
 mod runtime;
 #[cfg(all(target_os = "linux", feature = "experimental-filelog"))]
 mod runtime_worker;

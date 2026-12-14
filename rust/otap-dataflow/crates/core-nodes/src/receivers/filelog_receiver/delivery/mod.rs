@@ -33,6 +33,9 @@ pub(crate) trait RetainedBatch {
     type Error: std::error::Error + Send + Sync + 'static;
     fn failure(&self) -> Option<Self::Error>;
     fn retained(&self) -> Option<BatchView<'_>>;
+    fn progress_authorized(&self) -> bool {
+        true
+    }
     fn release_applied(
         &mut self,
         applied: &[cp::UpdateProgress],
@@ -489,12 +492,17 @@ impl<B: RetainedBatch> Delivery<B> {
                 }
             })
         } else {
+            let operations = progress
+                .iter()
+                .cloned()
+                .map(cp::Operation::UpdateProgress)
+                .collect();
+            if !self.builder.progress_authorized() {
+                self.cancel();
+                return Ok(CheckpointOutcome::NotReady);
+            }
             owner.append_checkpoint(
-                progress
-                    .iter()
-                    .cloned()
-                    .map(cp::Operation::UpdateProgress)
-                    .collect(),
+                operations,
                 if self.sync_interval.is_zero() {
                     Durability::Sync
                 } else {

@@ -3,6 +3,7 @@
 
 use super::{
     config::{CompiledConfig, Config},
+    coordination::{self, Endpoint, Protocol, Session},
     delivery::{Correlation, send_attempt},
     runtime_worker::{self, Command},
     startup::{StartupError, WorkerInputs},
@@ -21,6 +22,7 @@ use otel_arrow_dfe_engine::{
     state_dir::StateDirectory,
     terminal_state::TerminalState,
     wiring_contract::{OutputFanoutRule, TopicRequirements, WiringContract},
+    work_coordinator::WorkParticipant,
 };
 use otel_arrow_dfe_filelog_checkpoint::store::StateRoot;
 use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, pdata::OtapPdata};
@@ -31,6 +33,7 @@ struct Receiver {
     config: CompiledConfig,
     root: StateDirectory,
     pressure: LocalReceiverAdmissionState,
+    participant: Option<WorkParticipant<Protocol>>,
 }
 
 fn invalid(message: impl ToString) -> ConfigError {
@@ -89,11 +92,20 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
         )?;
         let pressure =
             LocalReceiverAdmissionState::from_process_state(&pipeline.memory_pressure_state());
+        let participant = config
+            .inputs()
+            .settings()
+            .discovery
+            .coordinated
+            .then(|| pipeline.work_coordinator::<Protocol>(coordination::ROLE))
+            .transpose()
+            .map_err(invalid)?;
         Ok(ReceiverWrapper::local(
             Receiver {
                 config,
                 root,
                 pressure,
+                participant,
             },
             node,
             user,
@@ -102,7 +114,7 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
         .with_startup_readiness())
     },
     context_declarations: None,
-    work_coordinators: None,
+    work_coordinators: Some(coordination::declarations),
     wiring_contract: WiringContract {
         topic_requirements: TopicRequirements::SUBSCRIBER_ACK
             .union(TopicRequirements::SINGLE_SUBSCRIBER),
@@ -128,6 +140,7 @@ impl local::Receiver<OtapPdata> for Receiver {
             root,
             config,
             pressure,
+            participant,
         } = *self;
         let drain_timeout = config.inputs().settings().drain_timeout;
         let mut workers = Workers::new(config.inputs().settings().worker_shutdown_timeout)
@@ -147,20 +160,20 @@ impl local::Receiver<OtapPdata> for Receiver {
             budget: Arc::default(),
             paused,
         };
-        let discovery_intake = intake.clone();
-        workers
-            .start_discovery(move |cancel| {
-                if let Some(setup) =
-                    futures::executor::block_on(observations.receive_setup(scanner_rx))
-                    && let Err(error) =
-                        runtime_worker::discover(setup, observations, discovery_intake, cancel)
-                {
-                    // The worker group propagates termination to the receiver.
-                    // Preserve the concrete discovery failure in its join report.
-                    panic!("filelog discovery stopped: {error}");
-                }
-            })
-            .map_err(|e| error(e.to_string()))?;
+        let mut reader_ready = Some(ready_tx);
+        let endpoint = Endpoint {
+            observations,
+            setup: scanner_rx,
+            intake: intake.clone(),
+            ready: if participant.is_some() {
+                reader_ready.take()
+            } else {
+                None
+            },
+        };
+        let mut joined = None;
+        let mut session = None;
+        let mut loss = participant.as_ref().map(WorkParticipant::authority_loss);
         let commands = output.command_sender();
         #[cfg(test)]
         let probe = super::runtime_tests::probe();
@@ -168,25 +181,84 @@ impl local::Receiver<OtapPdata> for Receiver {
         if let Some(p) = &probe {
             p.register(commands.clone());
         }
-        workers
-            .start_read_checkpoint(move |cancel| {
-                let result = (|| {
-                    let root = StateRoot::from_borrowed_fd(root.as_fd())?;
-                    let startup = WorkerInputs::open(config, &root, &cancel)?;
-                    runtime_worker::run(
-                        startup,
-                        input,
-                        scanner_tx,
-                        ready_tx,
-                        intake,
-                        cancel,
+        let setup = async {
+            let authority = if let Some(participant) = participant {
+                session = Some(
+                    Session::activate(participant)
+                        .await
+                        .map_err(|e| error(e.to_string()))?,
+                );
+                let session = session.as_ref().expect("activated");
+                let (tx, rx) = oneshot::channel();
+                let receipt = session
+                    .connect(endpoint, tx)
+                    .map_err(|e| error(e.to_string()))?;
+                joined = Some(rx);
+                receipt
+                    .await
+                    .map_err(|_| error("filelog discovery startup abandoned".into()))?
+                    .map_err(|e| error(e.to_string()))?;
+                let grant = session.grant();
+                Some((
+                    grant.clone(),
+                    grant.try_admit().map_err(|e| error(e.to_string()))?,
+                ))
+            } else {
+                workers
+                    .start_discovery(move |cancel| endpoint.run(cancel))
+                    .map_err(|e| error(e.to_string()))?;
+                None
+            };
+            workers
+                .start_read_checkpoint(move |cancel| {
+                    let result = (|| {
+                        let root = StateRoot::from_borrowed_fd(root.as_fd())?;
+                        #[cfg(not(test))]
+                        let startup = WorkerInputs::open(config, &root, &cancel)?;
                         #[cfg(test)]
-                        probe,
-                    )
-                })();
-                let _ = done_tx.send(result);
-            })
-            .map_err(|e| error(e.to_string()))?;
+                        let startup = WorkerInputs::open_observing(config, &root, &cancel, || {
+                            if let Some(probe) = &probe {
+                                probe.namespace_locked();
+                            }
+                        })?;
+                        runtime_worker::run(
+                            startup,
+                            input,
+                            scanner_tx,
+                            reader_ready,
+                            intake,
+                            cancel,
+                            authority,
+                            #[cfg(test)]
+                            probe,
+                        )
+                    })();
+                    let _ = done_tx.send(result);
+                })
+                .map_err(|e| error(e.to_string()))
+        };
+        let startup = if loss.is_none() {
+            setup.await
+        } else {
+            tokio::pin!(setup);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = async { loss.as_mut().expect("coordinated").changed().await }, if loss.is_some() => break Err(error("filelog coordinator authority lost during startup".into())),
+                    msg = control.recv() => match msg {
+                        Ok(NodeControlMsg::MemoryPressureChanged { update }) => {
+                            pressure.apply(update);
+                            let _ = pause_tx.send_replace(pressure.should_shed_ingress());
+                        }
+                        Ok(NodeControlMsg::Shutdown { .. } | NodeControlMsg::DrainIngress { .. }) => break Err(error("filelog startup interrupted".into())),
+                        Err(e) => break Err(e.into()),
+                        _ => {}
+                    },
+                    result = &mut setup => break result,
+                }
+            }
+        };
+        let reader_started = startup.is_ok();
         let mut starting = true;
         let mut draining = false;
         let mut send = std::pin::pin!(None);
@@ -197,12 +269,30 @@ impl local::Receiver<OtapPdata> for Receiver {
         let mut pending_sent = None;
         let mut pending_reply = None;
         let mut pending_drain = false;
-        let (deadline_tx, deadline_rx) = oneshot::channel();
-        let mut deadline_tx = Some(deadline_tx);
+        let mut revoked = false;
+        let mut drain_until: Option<std::time::Instant> = None;
         let reactor = async {
+            startup?;
             loop {
                 tokio::select! {
                     biased;
+                    _ = async { tokio::time::sleep_until(drain_until.expect("drain deadline").into()).await }, if drain_until.is_some() => {
+                        return Err(error("filelog delivery drain timed out".into()));
+                    }
+                    _ = async { loss.as_mut().expect("coordinated").changed().await }, if loss.is_some() => {
+                        return Err(error("filelog coordinator authority lost".into()));
+                    }
+                    result = async {session.as_mut().expect("coordinated").revoked().await}, if session.is_some() && !revoked => {
+                        result.map_err(|e| error(e.to_string()))?;
+                        if starting { return Err(error("filelog grant revoked during startup".into())); }
+                        revoked = true;
+                        let _ = pause_tx.send_replace(true);
+                        if drain_until.is_none() {
+                            draining = true;
+                            drain_until = Some(std::time::Instant::now() + drain_timeout);
+                            pending_drain = true;
+                        }
+                    }
                     _ = cancel.cancelled() => {
                         if draining { break; }
                         return Err(error("filelog worker stopped".to_owned()));
@@ -211,10 +301,15 @@ impl local::Receiver<OtapPdata> for Receiver {
                         let (data, ack) = match message? {
                             NodeControlMsg::Shutdown { .. } => { draining = false; break; },
                             NodeControlMsg::DrainIngress { deadline, .. } => {
-                                if let Some(tx) = deadline_tx.take() {
+                                if starting && session.is_some() {
+                                    return Err(error("filelog coordinator startup interrupted".into()));
+                                }
+                                if let Some(current) = &mut drain_until {
+                                    *current = (*current).min(deadline);
+                                } else {
                                     draining = true;
                                     let local = std::time::Instant::now().checked_add(drain_timeout).unwrap_or(deadline);
-                                    let _ = tx.send(deadline.min(local));
+                                    drain_until = Some(deadline.min(local));
                                     pending_drain = true;
                                     #[cfg(test)]
                                     if let Some(p) = super::runtime_tests::probe() {
@@ -228,7 +323,7 @@ impl local::Receiver<OtapPdata> for Receiver {
                             NodeControlMsg::MemoryPressureChanged { update } => {
                                 pressure.apply(update);
                                 let _ = pause_tx.send_if_modified(|paused| {
-                                    let next = pressure.should_shed_ingress();
+                                    let next = revoked || pressure.should_shed_ingress();
                                     let changed = next != *paused;
                                     *paused = next;
                                     changed
@@ -290,30 +385,33 @@ impl local::Receiver<OtapPdata> for Receiver {
             Ok(())
         };
         // Bound the whole drain, including a blocked worker command or downstream send.
-        let result = {
-            tokio::pin!(reactor);
-            tokio::select! {
-                result = &mut reactor => result,
-                Ok(deadline) = deadline_rx => {
-                    tokio::time::timeout_at(deadline.into(), reactor).await
-                        .unwrap_or_else(|_| Err(error("filelog delivery drain timed out".to_owned())))
-                }
-            }
+        let result = reactor.await;
+        let deadline = cancel.cancel();
+        let mut report = workers.join().await;
+        let remote_requested = joined.is_some();
+        if let Some(rx) = joined {
+            report.discovery = tokio::time::timeout_at(deadline.into(), rx)
+                .await
+                .ok()
+                .and_then(Result::ok);
+        }
+        let clean = |outcome: &Option<WorkerOutcome>| {
+            matches!(
+                outcome,
+                Some(WorkerOutcome::Joined {
+                    deadline_missed: false
+                })
+            )
         };
-        let _ = cancel.cancel();
-        let report = workers.join().await;
-        if [&report.read_checkpoint, &report.discovery]
-            .into_iter()
-            .any(|r| {
-                !matches!(
-                    r,
-                    Some(WorkerOutcome::Joined {
-                        deadline_missed: false
-                    })
-                )
-            })
+        if (reader_started && !clean(&report.read_checkpoint))
+            || ((remote_requested || report.discovery.is_some()) && !clean(&report.discovery))
         {
-            return Err(error(format!("filelog worker shutdown: {report:?}")));
+            let cause = result.err().map(|e| format!("{e}; ")).unwrap_or_default();
+            return Err(error(format!("{cause}filelog worker shutdown: {report:?}")));
+        }
+        if !reader_started {
+            result?;
+            return Err(error("filelog read worker not started".into()));
         }
         // Once joined the result is available even if worker exit and channel closure raced.
         let worker_result = done.try_recv().map_err(|e| error(e.to_string()))?;
@@ -331,10 +429,23 @@ impl local::Receiver<OtapPdata> for Receiver {
         }
         result?;
         if draining {
+            if loss.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Err(error(
+                    "filelog coordinator authority lost during drain".into(),
+                ));
+            }
             if !completed_drain {
                 return Err(error(
                     "filelog worker stopped before completing drain".to_owned(),
                 ));
+            }
+            if revoked {
+                session
+                    .as_ref()
+                    .expect("coordinated")
+                    .release()
+                    .await
+                    .map_err(|e| error(e.to_string()))?;
             }
             effects.notify_receiver_drained().await?;
         }

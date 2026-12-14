@@ -212,6 +212,8 @@ impl Default for Config {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Discovery {
+    /// Run discovery under a Basic WorkCoordinator (experimental Linux receiver).
+    pub coordinated: bool,
     /// `reconcile_interval` in the Phase 1 configuration contract.
     #[serde(with = "humantime_serde")]
     pub reconcile_interval: Duration,
@@ -221,6 +223,7 @@ pub struct Discovery {
 impl Default for Discovery {
     fn default() -> Self {
         Self {
+            coordinated: false,
             reconcile_interval: Duration::from_secs(5),
             reconcile_jitter_percent: 10,
         }
