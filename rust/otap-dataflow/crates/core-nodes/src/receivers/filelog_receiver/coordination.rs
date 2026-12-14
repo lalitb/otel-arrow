@@ -6,8 +6,8 @@
 
 use super::{
     config::Config,
-    runtime_worker::{self, Intake, Offer, ScannerSetup},
-    workers::{Cancellation, Discovery, WorkerOutcome, Workers},
+    runtime_worker::{DiscoveryInputs, Offer},
+    workers::{WorkerOutcome, Workers},
 };
 use async_trait::async_trait;
 use otel_arrow_dfe_config::{error::Error as ConfigError, node::NodeUserConfig};
@@ -24,32 +24,9 @@ impl WorkProtocol for Protocol {
     type CoordinatorNotice = ();
 }
 
-pub(super) struct Endpoint {
-    pub(super) observations: Discovery<Offer>,
-    pub(super) setup: oneshot::Receiver<ScannerSetup>,
-    pub(super) intake: Intake,
-    pub(super) ready: Option<oneshot::Sender<()>>,
-}
-
-impl Endpoint {
-    pub(super) fn run(self, cancel: Cancellation) {
-        let Some(setup) = futures::executor::block_on(self.observations.receive_setup(self.setup))
-        else {
-            return;
-        };
-        if self.ready.is_some_and(|tx| tx.send(()).is_err()) {
-            return;
-        }
-        if let Err(error) = runtime_worker::discover(setup, self.observations, self.intake, cancel)
-        {
-            panic!("filelog discovery stopped: {error}");
-        }
-    }
-}
-
 pub(super) struct Connect {
     grant: AssignmentGrant,
-    endpoint: Endpoint,
+    endpoint: DiscoveryInputs,
     started: oneshot::Sender<Result<(), CoordinatorError>>,
     joined: oneshot::Sender<WorkerOutcome>,
 }
@@ -182,8 +159,7 @@ impl WorkCoordinator<Protocol> for Provider {
             if let Err(error) = workers.0.start_observed_discovery(joined, move |cancel| {
                 let _ticket = ticket;
                 endpoint.run(cancel);
-            })
-            {
+            }) {
                 break Err(CoordinatorError::Failed(error.to_string()));
             }
             owner = Some(workers);
@@ -297,7 +273,7 @@ impl Session {
 
     pub(super) fn connect(
         &self,
-        endpoint: Endpoint,
+        endpoint: DiscoveryInputs,
         joined: oneshot::Sender<WorkerOutcome>,
     ) -> Result<oneshot::Receiver<Result<(), CoordinatorError>>, CoordinatorError> {
         let (started, receipt) = oneshot::channel();
@@ -334,10 +310,13 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::receivers::filelog_receiver::workers;
+    use crate::receivers::filelog_receiver::{
+        runtime_worker::{Intake, ScannerSetup},
+        workers::{self, Cancellation},
+    };
     use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
-    fn endpoint(cancel: Cancellation) -> (Endpoint, oneshot::Sender<ScannerSetup>) {
+    fn endpoint(cancel: Cancellation) -> (DiscoveryInputs, oneshot::Sender<ScannerSetup>) {
         let (observations, _, _) = workers::channels::<Offer, (), ()>(
             NonZeroUsize::MIN,
             NonZeroUsize::MIN,
@@ -347,7 +326,7 @@ mod tests {
         let (tx, setup) = oneshot::channel();
         let (_, paused) = tokio::sync::watch::channel(false);
         (
-            Endpoint {
+            DiscoveryInputs {
                 observations,
                 setup,
                 intake: Intake {
@@ -375,7 +354,9 @@ mod tests {
                 };
                 let (withdraw, commands) = flume::bounded(1);
                 let declaration = CoordinatorDeclaration::new::<Protocol, _>(ROLE, move || {
-                    Box::new(Provider { control: Some(commands) })
+                    Box::new(Provider {
+                        control: Some(commands),
+                    })
                 });
                 let (binding, task) = declaration
                     .prepare(
@@ -424,7 +405,10 @@ mod tests {
                 withdraw.send(TestControl::Withdraw).unwrap();
                 session.revoked().await.unwrap();
                 // No read worker was started. Only discovery can prevent retirement.
-                assert!(session.release().await.is_err(), "live scanner lost its admission ticket");
+                assert!(
+                    session.release().await.is_err(),
+                    "live scanner lost its admission ticket"
+                );
                 let _ = workers.cancellation().cancel();
                 assert_eq!(
                     joined.await.unwrap(),

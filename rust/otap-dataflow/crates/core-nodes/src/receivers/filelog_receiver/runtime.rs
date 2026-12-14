@@ -3,9 +3,9 @@
 
 use super::{
     config::{CompiledConfig, Config},
-    coordination::{self, Endpoint, Protocol, Session},
+    coordination::{self, Protocol, Session},
     delivery::{Correlation, send_attempt},
-    runtime_worker::{self, Command},
+    runtime_worker::{self, Command, DiscoveryInputs},
     startup::{StartupError, WorkerInputs},
     workers::{self, WorkerOutcome, Workers},
 };
@@ -26,8 +26,26 @@ use otel_arrow_dfe_engine::{
 };
 use otel_arrow_dfe_filelog_checkpoint::store::StateRoot;
 use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, pdata::OtapPdata};
+use std::time::{Duration, Instant};
 use std::{num::NonZeroUsize, os::fd::AsFd, path::Path, sync::Arc};
 use tokio::sync::oneshot;
+
+/// Only the first request enqueues Drain. Subsequent requests can shorten,
+/// but cannot restart, the deadline for the same worker and downstream path.
+fn request_drain(until: &mut Option<Instant>, local: Duration, outer: Option<Instant>) -> bool {
+    if let Some(deadline) = until {
+        if let Some(outer) = outer {
+            *deadline = (*deadline).min(outer);
+        }
+        return false;
+    }
+    let now = Instant::now();
+    let deadline = now
+        .checked_add(local)
+        .unwrap_or_else(|| outer.unwrap_or(now));
+    *until = Some(outer.map_or(deadline, |outer| deadline.min(outer)));
+    true
+}
 
 struct Receiver {
     config: CompiledConfig,
@@ -161,7 +179,7 @@ impl local::Receiver<OtapPdata> for Receiver {
             paused,
         };
         let mut reader_ready = Some(ready_tx);
-        let endpoint = Endpoint {
+        let endpoint = DiscoveryInputs {
             observations,
             setup: scanner_rx,
             intake: intake.clone(),
@@ -287,9 +305,8 @@ impl local::Receiver<OtapPdata> for Receiver {
                         if starting { return Err(error("filelog grant revoked during startup".into())); }
                         revoked = true;
                         let _ = pause_tx.send_replace(true);
-                        if drain_until.is_none() {
+                        if request_drain(&mut drain_until, drain_timeout, None) {
                             draining = true;
-                            drain_until = Some(std::time::Instant::now() + drain_timeout);
                             pending_drain = true;
                         }
                     }
@@ -304,12 +321,8 @@ impl local::Receiver<OtapPdata> for Receiver {
                                 if starting && session.is_some() {
                                     return Err(error("filelog coordinator startup interrupted".into()));
                                 }
-                                if let Some(current) = &mut drain_until {
-                                    *current = (*current).min(deadline);
-                                } else {
+                                if request_drain(&mut drain_until, drain_timeout, Some(deadline)) {
                                     draining = true;
-                                    let local = std::time::Instant::now().checked_add(drain_timeout).unwrap_or(deadline);
-                                    drain_until = Some(deadline.min(local));
                                     pending_drain = true;
                                     #[cfg(test)]
                                     if let Some(p) = super::runtime_tests::probe() {

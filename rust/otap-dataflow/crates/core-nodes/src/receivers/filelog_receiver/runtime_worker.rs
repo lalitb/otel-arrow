@@ -287,7 +287,29 @@ impl Intake {
     }
 }
 
-pub(super) fn discover(
+pub(super) struct DiscoveryInputs {
+    pub(super) observations: Discovery<Offer>,
+    pub(super) setup: oneshot::Receiver<ScannerSetup>,
+    pub(super) intake: Intake,
+    pub(super) ready: Option<oneshot::Sender<()>>,
+}
+
+impl DiscoveryInputs {
+    pub(super) fn run(self, cancel: Cancellation) {
+        let Some(setup) = futures::executor::block_on(self.observations.receive_setup(self.setup))
+        else {
+            return;
+        };
+        if self.ready.is_some_and(|tx| tx.send(()).is_err()) {
+            return;
+        }
+        if let Err(error) = discover(setup, self.observations, self.intake, cancel) {
+            panic!("filelog discovery stopped: {error}");
+        }
+    }
+}
+
+fn discover(
     setup: ScannerSetup,
     channels: Discovery<Offer>,
     intake: Intake,
