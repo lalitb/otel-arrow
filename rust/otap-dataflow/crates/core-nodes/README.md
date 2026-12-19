@@ -55,6 +55,7 @@ Receivers ingest data into a pipeline.
 
 | Type | Feature | Stability | Description |
 | --- | --- | --- | --- |
+| [`receiver:filelog`](src/receivers/filelog_receiver/README.md) | `experimental-filelog` | experimental | Reads logs from local files on Linux and resumes from saved checkpoints. |
 | [`receiver:host_metrics`](src/receivers/host_metrics_receiver/README.md) | `host-metrics` | experimental | Emits Linux `system.*` host metrics from procfs and sysfs. |
 | [`receiver:internal_telemetry`](src/receivers/internal_telemetry_receiver/README.md) | Always enabled | experimental | Consumes internal engine log events for observability pipelines. |
 | [`receiver:journald`](src/receivers/journald_receiver/README.md) | `journald` | experimental | Reads local `systemd-journald` records with journald source filters. |
