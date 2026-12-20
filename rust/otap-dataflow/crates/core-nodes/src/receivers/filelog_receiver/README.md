@@ -24,6 +24,10 @@ acknowledged (`checkpoint.sync_interval: 0s`).
 For large backlogs, try increasing `batch.max_records` from `1024` to `4096`
 to reduce sync frequency. Larger batches can increase memory use and latency.
 
+Heavy log writes can slow checkpoint syncs and delay collection. For
+high-volume workloads, consider placing `engine.state_dir` on a separate
+storage device from the log files.
+
 A nonzero `checkpoint.sync_interval` delays disk synchronization. After a
 power failure, Filelog may replay records or refuse to start if the
 checkpoint is damaged.
