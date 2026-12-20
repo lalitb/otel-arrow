@@ -32,4 +32,8 @@ A nonzero `checkpoint.sync_interval` delays disk synchronization. After a
 power failure, Filelog may replay records or refuse to start if the
 checkpoint is damaged.
 
-See the [configuration guide](docs/configuration.md) for details.
+See [receiver configuration and limitations](docs/configuration.md)
+and the [configuration reference][settings] for available settings
+and defaults.
+
+[settings]: ../../../../../docs/filelog-receiver-phase1-spec.md#fields-defaults-and-variants
