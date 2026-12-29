@@ -14,8 +14,12 @@ Keep one checkpoint transaction per batch. Off by default.
 
 ## Motivation
 
-A slow disk sync blocks the file reader. Larger batches reduce sync frequency,
-but increase message size and can delay delivery at low log rates.
+A slow disk sync blocks the reader, especially when [logs and checkpoints
+share a disk][latency]. Larger batches reduce sync frequency but can delay
+delivery at low log rates.
+
+Filelog already supports [multiple in-flight batches][window]. Sharing a
+sync would reduce the number of disk flushes while keeping batches small.
 
 ## Guide-level explanation
 
@@ -56,9 +60,16 @@ allows slot release before the checkpoint is durable.
 
 ## Prior art
 
-Filelog already supports [multiple in-flight batches](https://github.com/open-telemetry/otel-arrow/pull/5025).
-[Shared-disk measurements](https://github.com/open-telemetry/otel-arrow/issues/5220)
-show how disk contention affects delivery latency.
+- The [OpenTelemetry Go Collector][go-filelog] saves file positions at the
+  end of a poll, which can cover multiple batches.
+- [Fluentd][fluentd] updates its position file without forcing a disk sync
+  for each batch.
+- [PostgreSQL][postgresql] can commit several transactions with one sync
+  of its write-ahead log.
+
+PostgreSQL's group commit is the closest match. Filelog would keep each
+batch's transaction separate and release its slot only after the shared
+sync succeeds.
 
 ## Unresolved questions
 
@@ -70,3 +81,9 @@ show how disk contention affects delivery latency.
 
 If accepted, update the Phase 1 specification and conformance examples
 before implementing the change. Keep the existing checkpoint format.
+
+[latency]: https://github.com/open-telemetry/otel-arrow/issues/5220
+[window]: https://github.com/open-telemetry/otel-arrow/pull/5025
+[go-filelog]: https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/1042a67ab0cc6d2a5cbf8f1404f92e038526740f/pkg/stanza/fileconsumer/file.go#L166-L205
+[fluentd]: https://github.com/fluent/fluentd/blob/fd22c727bb1ddacec858da9f7030c677b6d0f53c/lib/fluent/plugin/in_tail/position_file.rb#L217-L232
+[postgresql]: https://www.postgresql.org/docs/current/wal-intro.html
