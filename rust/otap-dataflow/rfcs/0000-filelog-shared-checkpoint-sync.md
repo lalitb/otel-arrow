@@ -82,6 +82,12 @@ sync succeeds.
 If accepted, update the Phase 1 specification and conformance examples
 before implementing the change. Keep the existing checkpoint format.
 
+### Database receivers
+
+SQL receivers wait for each acknowledged page's checkpoint to reach disk
+before fetching the next page. A separate study could measure whether
+sharing syncs would help them catch up on large backlogs.
+
 [latency]: https://github.com/open-telemetry/otel-arrow/issues/5220
 [window]: https://github.com/open-telemetry/otel-arrow/pull/5025
 [go-filelog]: https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/1042a67ab0cc6d2a5cbf8f1404f92e038526740f/pkg/stanza/fileconsumer/file.go#L166-L205
